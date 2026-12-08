@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -554,6 +555,47 @@ func TestNewForModelProbesGivenModelAndEffort(t *testing.T) {
 	}
 	if !sawEffort(client.reqs, "low") {
 		t.Fatal("expected a probe at the configured effort \"low\"")
+	}
+}
+
+// A probe must send what a review sends at that effort: the settings the
+// profile knows for it, also for a probe that falls back to another effort.
+func TestCheckerProbesWithSettingsOfTheEffort(t *testing.T) {
+	thinkingOff := map[string]any{"chat_template_kwargs": map[string]any{"enable_thinking": false}}
+	profile := config.Profile{
+		Model: "model",
+		SupportedModels: []config.ModelCapabilities{{
+			Model:         "model",
+			DefaultEffort: "low",
+			Settings: []config.KnownSettings{
+				{Efforts: []string{"none"}, Temperature: new(0.7), ExtraBody: thinkingOff},
+				{Temperature: new(1.0)},
+			},
+		}},
+	}.WithModel("model")
+	client := &scriptedClient{}
+	checker := New(client, profile)
+	checker.SetParallel(false)
+	checker.Run(context.Background())
+
+	probed := map[string]bool{}
+	for _, req := range client.reqs {
+		probed[req.ReasoningEffort] = true
+		wantTemperature, wantBody := 1.0, map[string]any(nil)
+		if req.ReasoningEffort == "none" {
+			wantTemperature, wantBody = 0.7, thinkingOff
+		}
+		if req.Temperature == nil || *req.Temperature != wantTemperature || !reflect.DeepEqual(req.ExtraBody, wantBody) {
+			t.Fatalf("probe at %q sends temperature %v extra body %v, want %v and %v",
+				req.ReasoningEffort, req.Temperature, req.ExtraBody, wantTemperature, wantBody)
+		}
+		fallback, ok := req.EffortSettings("none")
+		if !ok || *fallback.Temperature != 0.7 || !reflect.DeepEqual(fallback.ExtraBody, thinkingOff) {
+			t.Fatalf("probe at %q falls back to none with %+v (ok %t), want the settings known for none", req.ReasoningEffort, fallback, ok)
+		}
+	}
+	if !probed["low"] || !probed["none"] {
+		t.Fatalf("probed efforts = %v, want low and none among them", probed)
 	}
 }
 

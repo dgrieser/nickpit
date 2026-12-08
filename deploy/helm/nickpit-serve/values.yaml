@@ -326,17 +326,22 @@ serve:
 # env-expanded, so secrets stay out of the ConfigMap:
 #   nickpitYaml: |
 #     active_profile: custom
-#     profiles:
-#       custom:
+#     providers:
+#       other:
 #         base_url: https://other-endpoint.example/v1
 #         api_key: ${MY_LLM_API_KEY}
+#     profiles:
+#       custom:
+#         provider: other
 #         model: some-model
-#         # Optional: run the "@small" steps on a second endpoint. A base_url
-#         # differing from the one above requires its own api_key.
+#         # Optional: run the "@small" steps on a second provider, here the
+#         # built-in mittwald one, with that provider's own key.
 #         small:
-#           base_url: https://llm.aihosting.mittwald.de/v1
-#           api_key: ${MITTWALD_LLM_API_KEY}
+#           provider: mittwald
 #           model: some-small-model
+# A document that still keeps base_url / api_key in a profile is read as
+# migrated on every start (the mounted file is read-only, so it is not
+# rewritten) and each review logs a notice: move it to the layout above.
 # ---------------------------------------------------------------------------
 # Seed the note commands (/nickpit review|abort|status|help) as GitLab comment
 # templates in every group configured under `serve` — GitLab has no way to

@@ -60,7 +60,9 @@ func TestCLIUpdatePublishesGitLabReviewWithoutMirroringChat(t *testing.T) {
 						t.Error(err)
 						return
 					}
-					if (!strings.Contains(r.URL.Path, "/small/") && !strings.Contains(string(raw), "PRIVATE CLI QUESTION")) || strings.Contains(string(raw), "UNRELATED REMOTE THREAD") {
+					// The summary pass shortens the corrected text; it gets no evidence.
+					summary := overall && models == 3
+					if (!summary && !strings.Contains(string(raw), "PRIVATE CLI QUESTION")) || strings.Contains(string(raw), "UNRELATED REMOTE THREAD") {
 						t.Error("incorrect correction evidence")
 					}
 					response := `{"updates":[{"id":"finding","action":"resolved","basis":"fixed","reason":"Current guard prevents the failure."}]}`
@@ -71,7 +73,9 @@ func TestCLIUpdatePublishesGitLabReviewWithoutMirroringChat(t *testing.T) {
 						case 2:
 							response = `{"overall_correctness":"patch is incorrect","overall_explanation":"Updated verdict based on the initiating question."}`
 						case 3:
-							if !strings.Contains(r.URL.Path, "/small/") || r.Header.Get("Authorization") != "Bearer small-token" {
+							// The built-in update workflow names no model, so the
+							// summary stays on the profile's endpoint and key.
+							if strings.Contains(r.URL.Path, "/small/") || r.Header.Get("Authorization") == "Bearer small-token" {
 								t.Error("summary used wrong model endpoint or credential")
 							}
 							response = `{"findings":[{"id":"00000000-0000-4000-8000-0000000a11ee","summarization":{"body":"Short corrected verdict."}}]}`
@@ -218,7 +222,7 @@ func TestCLIUpdatePublishesGitLabReviewWithoutMirroringChat(t *testing.T) {
 			if overall {
 				wantFindingHistory = 0
 				if out.Result.OverallExplanation != "Short corrected verdict." {
-					t.Fatal("small-model summary not applied")
+					t.Fatal("summary not applied")
 				}
 			}
 			if len(reviewmd.ReadHistory(notes[1]).Entries) != int(wantRevision) || len(reviewmd.ReadHistory(notes[2]).Entries) != wantFindingHistory {

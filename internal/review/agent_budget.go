@@ -209,7 +209,7 @@ func (e *Engine) finalizeBudgetAgent(ctx context.Context, req agentLoopRequest, 
 		e.logger.LiveAgentStart(ctx, req.Progress)
 		defer e.logger.LiveAgentDone(req.Progress)
 	}
-	call := reviewerFinalRequest(req, messages)
+	call := e.reviewerFinalRequest(req, messages)
 	defer func() { result.messages = call.Messages }()
 	for attempt := 0; ; attempt++ {
 		if ctx.Err() != nil {

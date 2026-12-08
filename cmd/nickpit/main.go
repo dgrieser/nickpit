@@ -129,11 +129,16 @@ func (a *app) newLogger() *logging.Logger {
 }
 
 type app struct {
-	model                     string
-	smallModel                string
-	baseURL                   string
-	apiKey                    string
-	smallBaseURL              string
+	model         string
+	smallModel    string
+	baseURL       string
+	apiKey        string
+	smallBaseURL  string
+	provider      string
+	smallProvider string
+	// configNotices holds the config notices already printed, so a command that
+	// loads the profile more than once reports each only once.
+	configNotices             map[string]bool
 	smallAPIKey               string
 	workDir                   string
 	profile                   string
@@ -370,7 +375,9 @@ func newRootCmd() *cobra.Command {
 	root.PersistentFlags().StringVar(&cli.smallModel, "small-model", "", "Small model identifier for workflow steps using model: \"@small\"")
 	root.PersistentFlags().StringVar(&cli.baseURL, "base-url", "", "LLM API base URL")
 	root.PersistentFlags().StringVar(&cli.apiKey, "api-key", "", "LLM API key")
-	root.PersistentFlags().StringVar(&cli.smallBaseURL, "small-base-url", "", "LLM API base URL for workflow steps using model: \"@small\"; requires --small-api-key when it differs from --base-url")
+	root.PersistentFlags().StringVar(&cli.provider, "provider", "", "Provider (config providers entry) to run on instead of the profile's")
+	root.PersistentFlags().StringVar(&cli.smallProvider, "small-provider", "", "Provider for workflow steps using model: \"@small\"; defaults to the profile's small.provider, then to the provider in use")
+	root.PersistentFlags().StringVar(&cli.smallBaseURL, "small-base-url", "", "LLM API base URL for workflow steps using model: \"@small\", instead of its provider's; requires --small-api-key when it differs from that")
 	root.PersistentFlags().StringVar(&cli.smallAPIKey, "small-api-key", "", "LLM API key for workflow steps using model: \"@small\"")
 	root.PersistentFlags().StringVar(&cli.workDir, "workdir", "", "Working directory")
 	root.PersistentFlags().StringVar(&cli.profile, "profile", "default", "Config profile name")
@@ -685,9 +692,11 @@ func (a *app) loadProfile() (string, config.Profile, error) {
 	}
 	forgeTokens, forgeBaseURLs := a.forgeOverrides()
 	cfg, profile, err := config.Load(a.configPath, config.Overrides{
-		Profile: profileOverride,
-		Model:   a.model,
+		Profile:  profileOverride,
+		Provider: a.provider,
+		Model:    a.model,
 		Small: config.SmallModelConfig{
+			Provider:          a.smallProvider,
 			Model:             a.smallModel,
 			BaseURL:           a.smallBaseURL,
 			APIKey:            a.smallAPIKey,
@@ -744,6 +753,16 @@ func (a *app) loadProfile() (string, config.Profile, error) {
 	})
 	if err != nil && !config.IsMissingLLMEndpoint(err) {
 		return "", config.Profile{}, err
+	}
+	for _, notice := range cfg.Notices {
+		if a.configNotices[notice] {
+			continue
+		}
+		if a.configNotices == nil {
+			a.configNotices = map[string]bool{}
+		}
+		a.configNotices[notice] = true
+		a.warnf("%s", notice)
 	}
 	// A missing model/base URL is returned with the normalized profile so a
 	// caller that needs no LLM can proceed; every other caller checks err.
@@ -1439,9 +1458,9 @@ func (a *app) newCheckCmd() *cobra.Command {
 			}
 			if profile.APIKey == "" {
 				if profile.APIKeyConfigured {
-					return fmt.Errorf("profile %q has an empty api_key value; %s", profileName, missingAPIKeyHint(profileName, true))
+					return fmt.Errorf("profile %q has an empty api_key value; %s", profileName, missingAPIKeyHint(profile.Provider, true))
 				}
-				return fmt.Errorf("missing LLM API key for profile %q; %s", profileName, missingAPIKeyHint(profileName, false))
+				return fmt.Errorf("missing LLM API key for profile %q; %s", profileName, missingAPIKeyHint(profile.Provider, false))
 			}
 			logger := a.newLogger()
 			a.logger = logger
@@ -1619,9 +1638,9 @@ func (a *app) runReview(ctx context.Context, source model.ReviewSource, retrieva
 
 	if needsSource && profile.APIKey == "" {
 		if profile.APIKeyConfigured {
-			return fmt.Errorf("profile %q has an empty api_key value; %s", profileName, missingAPIKeyHint(profileName, true))
+			return fmt.Errorf("profile %q has an empty api_key value; %s", profileName, missingAPIKeyHint(profile.Provider, true))
 		}
-		return fmt.Errorf("missing LLM API key for profile %q; %s", profileName, missingAPIKeyHint(profileName, false))
+		return fmt.Errorf("missing LLM API key for profile %q; %s", profileName, missingAPIKeyHint(profile.Provider, false))
 	}
 
 	req.DisableParallelToolCalls = a.disableParallelToolCalls
@@ -2497,25 +2516,21 @@ func reviewProducedNothing(result *model.ReviewResult) bool {
 	return reviewerSeen
 }
 
-func missingAPIKeyHint(profileName string, configured bool) string {
-	envVar := defaultAPIKeyEnvVar(profileName)
+// missingAPIKeyHint says where the key of the provider in use is expected: the
+// variable a built-in provider reads it from, else the last-resort
+// NICKPIT_API_KEY. It goes by the provider, not the profile, since --provider
+// and a profile's own provider: key decide whose key is missing.
+func missingAPIKeyHint(provider string, configured bool) string {
+	envVar := defaultAPIKeyEnvVar(provider)
 	if configured {
-		return fmt.Sprintf("set %s or provide a non-empty api_key in config", envVar)
+		return fmt.Sprintf("set %s or provide a non-empty api_key in the provider %q in config", envVar, provider)
 	}
-	return fmt.Sprintf("set %s or provide api_key in config", envVar)
+	return fmt.Sprintf("set %s or provide api_key in the provider %q in config", envVar, provider)
 }
 
-func defaultAPIKeyEnvVar(profileName string) string {
-	defaults := config.DefaultConfig()
-	profile, ok := defaults.Profiles[profileName]
-	if !ok && profileName == config.DefaultFallbackProfileName {
-		profile = defaults.Profiles[config.DefaultProfileName]
-		ok = true
-	}
-	if ok {
-		if envVar := envVarName(profile.APIKey); envVar != "" {
-			return envVar
-		}
+func defaultAPIKeyEnvVar(provider string) string {
+	if envVar := envVarName(config.DefaultConfig().Providers[provider].APIKey); envVar != "" {
+		return envVar
 	}
 	return "NICKPIT_API_KEY"
 }

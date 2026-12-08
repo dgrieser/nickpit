@@ -1085,8 +1085,10 @@ func TestSmallModelRequirementsForDefaultSpecDoNotRequireTools(t *testing.T) {
 	if requirements.Tools {
 		t.Fatalf("default small-model requirements should not require tools: %+v", requirements)
 	}
-	if !requirements.JSONSchema || requirements.JSONOutput {
-		t.Fatalf("default small-model requirements = %+v, want JSON schema only", requirements)
+	// The default workflow names no model. What still runs on the small one is
+	// the reasoning summary of its exploring agents, which is plain text.
+	if !requirements.Response || requirements.JSONSchema || requirements.JSONOutput {
+		t.Fatalf("default small-model requirements = %+v, want a response only", requirements)
 	}
 
 	result := modelcheck.Result{
@@ -1698,7 +1700,13 @@ func TestRunReviewRevalidatesPrimaryWhenSmallForcesPromptSchema(t *testing.T) {
 		Reasoning:    config.ReasoningCapabilities{Traces: true, Efforts: []string{"high"}},
 	}
 	source := &recordingSource{}
-	err := (&app{}).runReview(context.Background(), source, nil, "default", config.Profile{
+	// The default workflow names no model; a step has to ask for @small.
+	specPath := filepath.Join(t.TempDir(), "spec.yaml")
+	spec := "version: 1\nsteps:\n  - type: review:security\n  - type: finalize\n    config:\n      model: \"@small\"\n"
+	if err := os.WriteFile(specPath, []byte(spec), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := (&app{specPath: specPath}).runReview(context.Background(), source, nil, "default", config.Profile{
 		Model:           "primary",
 		BaseURL:         "http://127.0.0.1:1",
 		APIKey:          "token",
@@ -2063,46 +2071,41 @@ func captureStdout(t *testing.T, fn func()) string {
 	return captureOutput(t, &os.Stdout, fn)
 }
 
-func TestMissingAPIKeyHintUsesDefaultProfileEnv(t *testing.T) {
+// The hint names the variable of the provider in use, not of the profile: with
+// --provider the two differ.
+func TestMissingAPIKeyHintUsesProviderEnv(t *testing.T) {
 	tests := []struct {
-		name    string
-		profile string
-		want    string
+		provider string
+		want     string
 	}{
-		{
-			name:    "default",
-			profile: "default",
-			want:    "set OPENROUTER_API_KEY or provide api_key in config",
-		},
-		{
-			name:    "openrouter alias",
-			profile: "openrouter",
-			want:    "set OPENROUTER_API_KEY or provide api_key in config",
-		},
-		{
-			name:    "mittwald",
-			profile: "mittwald",
-			want:    "set MITTWALD_LLM_API_KEY or provide api_key in config",
-		},
-		{
-			name:    "mistral",
-			profile: "mistral",
-			want:    "set MISTRAL_API_KEY or provide api_key in config",
-		},
-		{
-			name:    "unknown",
-			profile: "custom",
-			want:    "set NICKPIT_API_KEY or provide api_key in config",
-		},
+		{provider: "openrouter", want: `set OPENROUTER_API_KEY or provide api_key in the provider "openrouter" in config`},
+		{provider: "mittwald", want: `set MITTWALD_LLM_API_KEY or provide api_key in the provider "mittwald" in config`},
+		{provider: "mistral", want: `set MISTRAL_API_KEY or provide api_key in the provider "mistral" in config`},
+		{provider: "custom", want: `set NICKPIT_API_KEY or provide api_key in the provider "custom" in config`},
 	}
-
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := missingAPIKeyHint(tt.profile, false)
-			if got != tt.want {
+		t.Run(tt.provider, func(t *testing.T) {
+			if got := missingAPIKeyHint(tt.provider, false); got != tt.want {
 				t.Fatalf("hint = %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestCheckModelNamesTheKeyOfTheSelectedProvider(t *testing.T) {
+	for _, name := range []string{"OPENROUTER_API_KEY", "MITTWALD_LLM_API_KEY", "NICKPIT_API_KEY"} {
+		t.Setenv(name, "")
+	}
+	cfgPath := filepath.Join(t.TempDir(), "cfg.yaml")
+	if err := os.WriteFile(cfgPath, []byte("active_profile: default\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	checkCmd := (&app{configPath: cfgPath, profile: "default", provider: "mittwald", model: "some-model"}).newCheckCmd()
+	checkCmd.SetArgs([]string{"model"})
+	checkCmd.SilenceUsage, checkCmd.SilenceErrors = true, true
+	err := checkCmd.ExecuteContext(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "MITTWALD_LLM_API_KEY") || strings.Contains(err.Error(), "OPENROUTER_API_KEY") {
+		t.Fatalf("error = %v, want the mittwald key variable", err)
 	}
 }
 

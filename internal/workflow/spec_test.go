@@ -48,7 +48,6 @@ func TestDefaultSpecsValidate(t *testing.T) {
 // static YAML does not, so reordering/renaming a vector (or changing the step
 // sequence) must fail here and force a matching default.yaml edit.
 func TestDefaultSpecMatchesConstants(t *testing.T) {
-	small := SmallModelAlias
 	cluster := ScopeCluster
 	all := ScopeAll
 	finding := ScopeFinding
@@ -65,12 +64,6 @@ func TestDefaultSpecMatchesConstants(t *testing.T) {
 	weight15 := 15
 	weight30 := 30
 	weight50 := 50
-	reviewConfig := func() *StepOverride {
-		return &StepOverride{
-			MineReasoning:   &AgentOverride{Model: &small},
-			CompileFindings: &AgentOverride{Model: &small},
-		}
-	}
 	on := true
 	fullContext := func() *ContextInclude {
 		return &ContextInclude{StyleGuides: &on, Diff: &on, Commits: &on, Comments: &on, Toolchain: &on, ProjectContext: &on}
@@ -79,14 +72,14 @@ func TestDefaultSpecMatchesConstants(t *testing.T) {
 	laneNames := []string{"Code quality", "Security", "Architecture", "Performance", "Testing", "Best practices"}
 	for i, id := range ReviewVectorIDs {
 		parallel[i] = StepEntry{Name: laneNames[i], Lane: []StepEntry{
-			{Type: StepReviewPrefix + id, Config: reviewConfig()},
-			{Type: StepVerifyPrefix + id, Config: &StepOverride{Scope: &finding, TimeBudget: &TimeBudget{Weight: &weight30}, Categorize: &AgentOverride{Model: &small, TimeBudget: &TimeBudget{Weight: &weight5, MaxSeconds: &max30}}}},
+			{Type: StepReviewPrefix + id},
+			{Type: StepVerifyPrefix + id, Config: &StepOverride{Scope: &finding, TimeBudget: &TimeBudget{Weight: &weight30}, Categorize: &AgentOverride{TimeBudget: &TimeBudget{Weight: &weight5, MaxSeconds: &max30}}}},
 			{Type: StepDedupePrefix + id, Config: &StepOverride{Scope: &reviewer, TimeBudget: &TimeBudget{Weight: &weight15}, Context: fullContext()}},
 		}, Config: &StepOverride{TimeBudget: &TimeBudget{MaxSeconds: &max2400}}}
 	}
 	parallel = append(parallel, StepEntry{Name: "Imported findings", Lane: []StepEntry{
 		{Type: StepImportFindings, Config: &StepOverride{Group: &importedGroup, Source: &importedSource}},
-		{Type: StepVerifyPrefix + importedGroup, Config: &StepOverride{Scope: &finding, Categorize: &AgentOverride{Model: &small, TimeBudget: &TimeBudget{Weight: &weight5, MaxSeconds: &max30}}}},
+		{Type: StepVerifyPrefix + importedGroup, Config: &StepOverride{Scope: &finding, Categorize: &AgentOverride{TimeBudget: &TimeBudget{Weight: &weight5, MaxSeconds: &max30}}}},
 		{Type: StepDedupePrefix + importedGroup, Config: &StepOverride{Scope: &reviewer}},
 	}, Config: &StepOverride{TimeBudget: &TimeBudget{MaxSeconds: &max2400}}})
 	want := Spec{Version: SpecVersion, Name: "Standard review", Steps: []StepEntry{
@@ -94,9 +87,9 @@ func TestDefaultSpecMatchesConstants(t *testing.T) {
 		{Name: "Review", Parallel: parallel},
 		{Name: "Finalize", Pipeline: []StepEntry{
 			{Type: StepMerge, Config: &StepOverride{Scope: &cluster, TimeBudget: &TimeBudget{Weight: &weight50}, Context: fullContext()}},
-			{Type: StepFinalize, Config: &StepOverride{Model: &small, Scope: &cluster, TimeBudget: &TimeBudget{Weight: &weight30}}},
-			{Type: StepVerdict, Config: &StepOverride{Model: &small, Scope: &all, TimeBudget: &TimeBudget{Weight: &weight10}}},
-			{Type: StepSummarize, Config: &StepOverride{Model: &small, Scope: &cluster, TimeBudget: &TimeBudget{Weight: &weight10}}},
+			{Type: StepFinalize, Config: &StepOverride{Scope: &cluster, TimeBudget: &TimeBudget{Weight: &weight30}}},
+			{Type: StepVerdict, Config: &StepOverride{Scope: &all, TimeBudget: &TimeBudget{Weight: &weight10}}},
+			{Type: StepSummarize, Config: &StepOverride{Scope: &cluster, TimeBudget: &TimeBudget{Weight: &weight10}}},
 		}, Config: &StepOverride{TimeBudget: &TimeBudget{MaxSeconds: &max900}}},
 		{Type: StepReconcile, Name: "Reconcile", Config: &StepOverride{Scope: &all, Group: &importedGroup}},
 	}}
@@ -370,9 +363,13 @@ func TestOverridesResolveMinPAndRepetitionPenalty(t *testing.T) {
 
 func TestLoadRejectsUnknownKeys(t *testing.T) {
 	cases := map[string]string{
-		"unknown top key":                 "version: 1\nbogus: x\nsteps:\n  - type: merge\n",
-		"unknown step key":                "version: 1\nsteps:\n  - type: merge\n    bogus: x\n",
-		"unknown config key":              "version: 1\nsteps:\n  - type: merge\n    config:\n      bogus: 1\n",
+		"unknown top key":    "version: 1\nbogus: x\nsteps:\n  - type: merge\n",
+		"unknown step key":   "version: 1\nsteps:\n  - type: merge\n    bogus: x\n",
+		"unknown config key": "version: 1\nsteps:\n  - type: merge\n    config:\n      bogus: 1\n",
+		// A workflow reaches providers through the profile only.
+		"provider in a step config":       "version: 1\nsteps:\n  - type: merge\n    config:\n      provider: mittwald\n",
+		"provider in an internal agent":   "version: 1\nsteps:\n  - type: review:security\n    config:\n      mine_reasoning:\n        provider: mittwald\n",
+		"provider at the top":             "version: 1\nprovider: mittwald\nsteps:\n  - type: merge\n",
 		"removed verify_drop_confidence":  "version: 1\nsteps:\n  - type: verdict\n    config:\n      verify_drop_confidence: 0.7\n",
 		"review-only config on merge":     "version: 1\nsteps:\n  - type: merge\n    config:\n      mine_reasoning: {}\n",
 		"unknown review internal key":     "version: 1\nsteps:\n  - type: review:security\n    config:\n      mine_reasoning:\n        bogus: 1\n",
@@ -1187,6 +1184,49 @@ func TestAgentOverrideResolveSmallModelAlias(t *testing.T) {
 	if gotProfile.MaxOutputRetries != 2 || gotReq.MaxOutputRetries != 2 {
 		t.Fatalf("max_output_retries = profile %d req %d, want 2/2", gotProfile.MaxOutputRetries, gotReq.MaxOutputRetries)
 	}
+}
+
+// A step or internal agent that names a model or an effort runs with the
+// settings the profile knows for that combination. What the step set
+// explicitly stays, also through a nested agent's switch to another model.
+func TestOverrideResolveUsesKnownSettings(t *testing.T) {
+	settings := func(temperature float64, topK int) config.ModelSettings {
+		return config.ModelSettings{Temperature: &temperature, TopK: &topK}
+	}
+	base := config.Profile{
+		Model: "primary",
+		SupportedModels: []config.ModelCapabilities{
+			{Model: "primary", DefaultEffort: "high", Settings: []config.KnownSettings{
+				{Efforts: []string{"none"}, ModelSettings: settings(0.7, 10)},
+				{ModelSettings: settings(1.0, 20)},
+			}},
+			{Model: "careful", DefaultEffort: "low", Settings: []config.KnownSettings{{ModelSettings: settings(0.3, 30)}}},
+			{Model: "other", Settings: []config.KnownSettings{{ModelSettings: settings(0.6, 40)}}},
+		},
+	}.WithModel("primary")
+	careful, other, none, noEffort := "careful", "other", "none", ""
+	assertProfile := func(label string, got config.Profile, model, effort string, temperature float64, topK int) {
+		t.Helper()
+		if got.Model != model || got.ReasoningEffort != effort || *got.Temperature != temperature || *got.TopK != topK {
+			t.Fatalf("%s = model %q effort %q temperature %v top_k %v, want %s/%q/%v/%v",
+				label, got.Model, got.ReasoningEffort, *got.Temperature, *got.TopK, model, effort, temperature, topK)
+		}
+	}
+	req := model.ReviewRequest{}
+
+	effortStep, _ := (&StepOverride{ReasoningEffort: &none}).Resolve(base, req)
+	assertProfile("step effort", effortStep, "primary", "none", 0.7, 10)
+
+	modelStep, _ := (&StepOverride{Model: &careful, Temperature: new(0.3)}).Resolve(base, req)
+	assertProfile("step model", modelStep, "careful", "low", 0.3, 30)
+
+	agent, _ := (&AgentOverride{Model: &other}).Resolve(modelStep, req)
+	assertProfile("agent model keeps the step's temperature", agent, "other", "high", 0.3, 40)
+
+	// An empty effort is a choice too: no model's default fills it again.
+	noEffortStep, _ := (&StepOverride{ReasoningEffort: &noEffort}).Resolve(base, req)
+	agent, _ = (&AgentOverride{Model: &careful}).Resolve(noEffortStep, req)
+	assertProfile("agent model without effort", agent, "careful", "", 0.3, 30)
 }
 
 func TestAgentOverrideResolveSmallModelAliasCarriesEndpoint(t *testing.T) {

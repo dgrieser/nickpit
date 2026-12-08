@@ -19,18 +19,12 @@ steps:
   - parallel:
       - lane:
           - type: review:codequality
-            config:
-              mine_reasoning:
-                model: "@small"
-              compile_findings:
-                model: "@small"
           - type: verify:codequality
             config:
               scope: finding
               time_budget:
                 weight: 30
               categorize:
-                model: "@small"
                 # The classifier's share of the verify step; the verifier takes
                 # the rest. Bounded because a classifier stalling on the endpoint
                 # used to consume the whole step and ship unverified findings.
@@ -55,18 +49,12 @@ steps:
             max_seconds: 2400
       - lane:
           - type: review:security
-            config:
-              mine_reasoning:
-                model: "@small"
-              compile_findings:
-                model: "@small"
           - type: verify:security
             config:
               scope: finding
               time_budget:
                 weight: 30
               categorize:
-                model: "@small"
                 # The classifier's share of the verify step; the verifier takes
                 # the rest. Bounded because a classifier stalling on the endpoint
                 # used to consume the whole step and ship unverified findings.
@@ -91,18 +79,12 @@ steps:
             max_seconds: 2400
       - lane:
           - type: review:architecture
-            config:
-              mine_reasoning:
-                model: "@small"
-              compile_findings:
-                model: "@small"
           - type: verify:architecture
             config:
               scope: finding
               time_budget:
                 weight: 30
               categorize:
-                model: "@small"
                 # The classifier's share of the verify step; the verifier takes
                 # the rest. Bounded because a classifier stalling on the endpoint
                 # used to consume the whole step and ship unverified findings.
@@ -127,18 +109,12 @@ steps:
             max_seconds: 2400
       - lane:
           - type: review:performance
-            config:
-              mine_reasoning:
-                model: "@small"
-              compile_findings:
-                model: "@small"
           - type: verify:performance
             config:
               scope: finding
               time_budget:
                 weight: 30
               categorize:
-                model: "@small"
                 # The classifier's share of the verify step; the verifier takes
                 # the rest. Bounded because a classifier stalling on the endpoint
                 # used to consume the whole step and ship unverified findings.
@@ -163,18 +139,12 @@ steps:
             max_seconds: 2400
       - lane:
           - type: review:testing
-            config:
-              mine_reasoning:
-                model: "@small"
-              compile_findings:
-                model: "@small"
           - type: verify:testing
             config:
               scope: finding
               time_budget:
                 weight: 30
               categorize:
-                model: "@small"
                 # The classifier's share of the verify step; the verifier takes
                 # the rest. Bounded because a classifier stalling on the endpoint
                 # used to consume the whole step and ship unverified findings.
@@ -199,18 +169,12 @@ steps:
             max_seconds: 2400
       - lane:
           - type: review:bestpractices
-            config:
-              mine_reasoning:
-                model: "@small"
-              compile_findings:
-                model: "@small"
           - type: verify:bestpractices
             config:
               scope: finding
               time_budget:
                 weight: 30
               categorize:
-                model: "@small"
                 # The classifier's share of the verify step; the verifier takes
                 # the rest. Bounded because a classifier stalling on the endpoint
                 # used to consume the whole step and ship unverified findings.
@@ -251,7 +215,6 @@ steps:
             config:
               scope: finding
               categorize:
-                model: "@small"
                 time_budget:
                   weight: 5
                   max_seconds: 30
@@ -278,19 +241,16 @@ steps:
             project_context: true
       - type: finalize
         config:
-          model: "@small"
           scope: cluster
           time_budget:
             weight: 30
       - type: verdict
         config:
-          model: "@small"
           scope: all
           time_budget:
             weight: 10
       - type: summarize
         config:
-          model: "@small"
           scope: cluster
           time_budget:
             weight: 10

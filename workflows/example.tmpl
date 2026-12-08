@@ -104,11 +104,12 @@
 {{SPEC}}
 # ---------------------------------------------------------------------------
 # Per-step overrides: every model parameter and budget can be set per step.
-# Unset = inherit from the active profile / CLI flags. (base_url / api_key stay
-# profile-level: a step cannot point itself at an endpoint.)
+# Unset = inherit from the active profile / CLI flags. (A workflow reaches
+# providers through the profile only: a step cannot name a provider or point
+# itself at an endpoint.)
 # Use `model: "@small"` to select profile.small, with unset small fields
-# falling back to the primary profile config. profile.small may carry its own
-# base_url / api_key, in which case every "@small" step runs against that second
+# falling back to the primary profile config. profile.small may name its own
+# provider, in which case every "@small" step runs against that second
 # endpoint (its own client, its own rate-limit backoff, its own model check).
 # A nested mine_reasoning / compile_findings / nudge / categorize / summarize_reasoning override that
 # names a concrete model stays on its step's endpoint — only "@small" selects one —

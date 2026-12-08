@@ -17,6 +17,7 @@ func ExampleYAML() ([]byte, error) {
 	cfg := DefaultConfig()
 	root := yamlMapping(
 		yamlEntry("active_profile", yamlScalar(cfg.ActiveProfile)),
+		yamlEntry("providers", exampleProvidersNode(cfg)),
 		yamlEntry("profiles", exampleProfilesNode(cfg)),
 	)
 	doc := &yaml.Node{
@@ -37,6 +38,19 @@ func ExampleYAML() ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
+func exampleProvidersNode(cfg *Config) *yaml.Node {
+	providers := yamlMapping()
+	for _, entry := range defaultProviders {
+		provider := cfg.Providers[entry.name]
+		providers.Content = append(providers.Content, yamlScalar(entry.name), yamlMapping(
+			yamlEntry("base_url", yamlScalar(provider.BaseURL)),
+			yamlEntry("api_key", yamlScalar(canonicalEnvRef(provider.APIKey))),
+			yamlEntry("models", supportedModelsNode(provider.Models)),
+		))
+	}
+	return providers
+}
+
 func exampleProfilesNode(cfg *Config) *yaml.Node {
 	profiles := yamlMapping()
 	for _, entry := range defaultProfiles {
@@ -49,11 +63,9 @@ func exampleProfilesNode(cfg *Config) *yaml.Node {
 func exampleProfileNode(profile Profile) *yaml.Node {
 	profile = exampleProfile(profile)
 	entries := []yamlNodeEntry{
+		yamlEntry("provider", yamlScalar(profile.Provider)),
 		yamlEntry("model", yamlScalar(profile.Model)),
 		yamlEntry("small", smallModelNode(profile.Small)),
-		yamlEntry("base_url", yamlScalar(profile.BaseURL)),
-		yamlEntry("api_key", yamlScalar(profile.APIKey)),
-		yamlEntry("supported_models", supportedModelsNode(profile.SupportedModels)),
 		yamlEntry("max_tokens", optionalIntNode(profile.MaxTokens)),
 		yamlEntry("temperature", optionalFloatNode(profile.Temperature)),
 		yamlEntry("top_p", optionalFloatNode(profile.TopP)),
@@ -102,9 +114,8 @@ func exampleProfileNode(profile Profile) *yaml.Node {
 
 func smallModelNode(small SmallModelConfig) *yaml.Node {
 	return yamlMapping(
+		yamlEntry("provider", yamlScalar(small.Provider)),
 		yamlEntry("model", yamlScalar(small.Model)),
-		yamlEntry("base_url", yamlScalar(small.BaseURL)),
-		yamlEntry("api_key", yamlScalar(small.APIKey)),
 		yamlEntry("max_tokens", optionalIntNode(small.MaxTokens)),
 		yamlEntry("temperature", optionalFloatNode(small.Temperature)),
 		yamlEntry("top_p", optionalFloatNode(small.TopP)),
@@ -139,9 +150,57 @@ func supportedModelsNode(models []ModelCapabilities) *yaml.Node {
 			yamlEntry("traces", yamlBool(model.Reasoning.Traces)),
 			yamlEntry("efforts", stringSliceNode(model.Reasoning.Efforts)),
 		)))
+		entries = append(entries,
+			yamlEntry("default_effort", yamlScalar(model.DefaultEffort)),
+			yamlEntry("settings", knownSettingsNode(model.Settings)),
+		)
 		seq.Content = append(seq.Content, yamlMapping(entries...))
 	}
 	return seq
+}
+
+func knownSettingsNode(known []KnownSettings) *yaml.Node {
+	seq := &yaml.Node{Kind: yaml.SequenceNode}
+	for _, entry := range known {
+		var entries []yamlNodeEntry
+		if len(entry.Efforts) > 0 {
+			entries = append(entries, yamlEntry("efforts", stringSliceNode(entry.Efforts)))
+		}
+		entries = append(entries, modelSettingsEntries(entry.ModelSettings)...)
+		seq.Content = append(seq.Content, yamlMapping(entries...))
+	}
+	return seq
+}
+
+// modelSettingsEntries renders only the settings that are known. An unset one
+// means "not known", and a null would read as a value to copy.
+func modelSettingsEntries(settings ModelSettings) []yamlNodeEntry {
+	var entries []yamlNodeEntry
+	if settings.MaxTokens != nil {
+		entries = append(entries, yamlEntry("max_tokens", yamlInt(*settings.MaxTokens)))
+	}
+	if settings.Temperature != nil {
+		entries = append(entries, yamlEntry("temperature", yamlFloat(*settings.Temperature)))
+	}
+	if settings.TopP != nil {
+		entries = append(entries, yamlEntry("top_p", yamlFloat(*settings.TopP)))
+	}
+	if settings.TopK != nil {
+		entries = append(entries, yamlEntry("top_k", yamlInt(*settings.TopK)))
+	}
+	if settings.MinP != nil {
+		entries = append(entries, yamlEntry("min_p", yamlFloat(*settings.MinP)))
+	}
+	if settings.PresencePenalty != nil {
+		entries = append(entries, yamlEntry("presence_penalty", yamlFloat(*settings.PresencePenalty)))
+	}
+	if settings.RepetitionPenalty != nil {
+		entries = append(entries, yamlEntry("repetition_penalty", yamlFloat(*settings.RepetitionPenalty)))
+	}
+	if settings.ExtraBody != nil {
+		entries = append(entries, yamlEntry("extra_body", mapNode(settings.ExtraBody)))
+	}
+	return entries
 }
 
 func stringSliceNode(values []string) *yaml.Node {
@@ -189,7 +248,13 @@ func optionalFloatNode(value *float64) *yaml.Node {
 	return yamlFloat(*value)
 }
 
+// mapNode renders an unset map as null, not as an empty mapping: read back from
+// a config file, `{}` is a value that was given, and would outrank the
+// extra_body a provider's models entry declares.
 func mapNode(values map[string]any) *yaml.Node {
+	if values == nil {
+		return yamlNull()
+	}
 	node := yamlMapping()
 	keys := make([]string, 0, len(values))
 	for key := range values {
@@ -212,9 +277,14 @@ func anyNode(value any) *yaml.Node {
 
 func exampleProfile(profile Profile) Profile {
 	profile = cloneProfile(profile)
-	profile.APIKey = canonicalEnvRef(profile.APIKey)
-	profile.Small.APIKey = canonicalEnvRef(profile.Small.APIKey)
+	// The example is copied into a config file, where a profile-level effort
+	// outranks the one a model runs at by default. The general default is
+	// therefore left out when the profile's model has its own.
+	reasoningEffort := profile.ReasoningEffort
 	profile = applyProfileDefaults(profile)
+	if known, _ := knownModel(profile.SupportedModels, profile.Model); known.DefaultEffort != "" {
+		profile.ReasoningEffort = reasoningEffort
+	}
 	if profile.GitHubToken == "" {
 		profile.GitHubToken = DefaultGitHubTokenRef
 	} else {

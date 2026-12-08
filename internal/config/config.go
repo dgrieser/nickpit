@@ -47,16 +47,43 @@ const (
 var envReferencePattern = regexp.MustCompile(`^\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\})$`)
 
 type Config struct {
-	ActiveProfile string             `yaml:"active_profile"`
-	Profiles      map[string]Profile `yaml:"profiles"`
+	ActiveProfile string              `yaml:"active_profile"`
+	Providers     map[string]Provider `yaml:"providers"`
+	Profiles      map[string]Profile  `yaml:"profiles"`
+	// Notices collects what loading the config changed without being asked,
+	// such as a config file migrated to the providers layout. The CLI prints
+	// them.
+	Notices []string `yaml:"-"`
+}
+
+// Provider is an LLM endpoint: where requests go, the key they carry, and what
+// is known about the models the endpoint serves. Profiles name a provider
+// instead of an endpoint, so several profiles and the small model of any of
+// them share one description of it.
+type Provider struct {
+	BaseURL string `yaml:"base_url"`
+	APIKey  string `yaml:"api_key"`
+	// Models are the models whose capabilities and request settings are known
+	// in advance. A model that is not listed still works; it is probed.
+	Models []ModelCapabilities `yaml:"models"`
+	// APIKeyConfigured marks an api_key written in the config file, also an
+	// empty one.
+	APIKeyConfigured bool `yaml:"-"`
 }
 
 type Profile struct {
-	Model                     string                 `yaml:"model"`
-	Small                     SmallModelConfig       `yaml:"small"`
-	BaseURL                   string                 `yaml:"base_url"`
-	APIKey                    string                 `yaml:"api_key"`
-	SupportedModels           []ModelCapabilities    `yaml:"supported_models"`
+	// Provider names the entry of Config.Providers the profile runs on. It is
+	// required: the endpoint, its key and the known models come from there.
+	Provider string           `yaml:"provider"`
+	Model    string           `yaml:"model"`
+	Small    SmallModelConfig `yaml:"small"`
+	// BaseURL, APIKey and SupportedModels are what the provider gives the
+	// profile, filled in when the config is loaded. They are not config file
+	// keys. --base-url / --api-key and their NICKPIT_* variables override the
+	// first two for one run.
+	BaseURL                   string                 `yaml:"-"`
+	APIKey                    string                 `yaml:"-"`
+	SupportedModels           []ModelCapabilities    `yaml:"-"`
 	MaxTokens                 *int                   `yaml:"max_tokens"`
 	Temperature               *float64               `yaml:"temperature"`
 	TopP                      *float64               `yaml:"top_p"`
@@ -116,18 +143,33 @@ type Profile struct {
 	MaxFindingsConfigured              bool    `yaml:"-"`
 	MaxSessionsConfigured              bool    `yaml:"-"`
 	TimeBudgetScaleConfigured          bool    `yaml:"-"`
+	// derived and derivedEffort hold what the profile did not set itself and
+	// resolveKnownSettings filled in: the request settings known for Model at
+	// the effort in use, and the effort Model runs at by default (or the
+	// general default). They follow the model and the effort, so a change of
+	// either replaces them, while explicit settings stay.
+	derived       ModelSettings
+	derivedEffort string
+	// reasoningEffortExplicit marks an effort set by WithReasoningEffort, which
+	// may be empty. Without it an empty effort means "not set".
+	reasoningEffortExplicit bool
 }
 
 // SmallModelConfig holds the model configuration workflow steps select with
 // model: "@small". Unset fields fall back to the profile's primary values —
-// including BaseURL and APIKey, so a small model on the same endpoint needs
-// neither. A BaseURL that differs from the profile's puts the small model on a
-// second LLM endpoint; that case requires its own APIKey (validated in
-// normalizeProfile) so the primary key is never sent to a foreign host.
+// including the provider, so a small model on the same endpoint names none. A
+// Provider of its own puts the small model on a second LLM endpoint, with that
+// provider's key and known models.
 type SmallModelConfig struct {
-	Model             string         `yaml:"model"`
-	BaseURL           string         `yaml:"base_url"`
-	APIKey            string         `yaml:"api_key"`
+	Provider string `yaml:"provider"`
+	Model    string `yaml:"model"`
+	// BaseURL and APIKey are not config file keys: they hold --small-base-url /
+	// --small-api-key and their NICKPIT_SMALL_* variables, which override the
+	// endpoint of the small model's provider for one run. A BaseURL that
+	// differs from that endpoint requires its own APIKey (validated in
+	// normalizeProfile), so the provider's key is never sent to another host.
+	BaseURL           string         `yaml:"-"`
+	APIKey            string         `yaml:"-"`
 	MaxTokens         *int           `yaml:"max_tokens"`
 	Temperature       *float64       `yaml:"temperature"`
 	TopP              *float64       `yaml:"top_p"`
@@ -137,6 +179,17 @@ type SmallModelConfig struct {
 	RepetitionPenalty *float64       `yaml:"repetition_penalty"`
 	ExtraBody         map[string]any `yaml:"extra_body"`
 	ReasoningEffort   string         `yaml:"reasoning_effort"`
+	// own is the provider the small model runs on when Provider names another
+	// one than the profile's. bindProviders fills it.
+	own boundProvider
+}
+
+// boundProvider is a provider as bound to a small model that names its own.
+type boundProvider struct {
+	bound   bool
+	BaseURL string
+	APIKey  string
+	Models  []ModelCapabilities
 }
 
 type ModelCapabilities struct {
@@ -150,6 +203,38 @@ type ModelCapabilities struct {
 	// ToolsJSONSchema reports whether tool calling works with the json_schema
 	// response format active in the same request; nil = never probed.
 	ToolsJSONSchema *bool `json:"tools_json_schema,omitempty" yaml:"tools_json_schema,omitempty"`
+	// DefaultEffort is the reasoning effort the model runs at when none is
+	// chosen. Settings are the request settings known for the model, by effort.
+	// Both are configuration, not probe results, so the capability cache does
+	// not store them.
+	DefaultEffort string          `json:"-" yaml:"default_effort,omitempty"`
+	Settings      []KnownSettings `json:"-" yaml:"settings,omitempty"`
+}
+
+// KnownSettings are the request settings known for a model at the listed
+// reasoning efforts; without Efforts, at every effort no other entry lists.
+//
+// The entries belong to a model of a provider, so the settings are known for
+// the combination of provider, model and effort. Choosing a provider, a model
+// and an effort is then enough: the known settings are the defaults, below
+// every setting given explicitly in the profile, in its small block, in the
+// environment or by a flag.
+type KnownSettings struct {
+	Efforts       []string `yaml:"efforts,omitempty"`
+	ModelSettings `yaml:",inline"`
+}
+
+// ModelSettings are the request settings that depend on the model and on the
+// effort it runs at.
+type ModelSettings struct {
+	MaxTokens         *int           `yaml:"max_tokens,omitempty"`
+	Temperature       *float64       `yaml:"temperature,omitempty"`
+	TopP              *float64       `yaml:"top_p,omitempty"`
+	TopK              *int           `yaml:"top_k,omitempty"`
+	MinP              *float64       `yaml:"min_p,omitempty"`
+	PresencePenalty   *float64       `yaml:"presence_penalty,omitempty"`
+	RepetitionPenalty *float64       `yaml:"repetition_penalty,omitempty"`
+	ExtraBody         map[string]any `yaml:"extra_body,omitempty"`
 }
 
 type ReasoningCapabilities struct {
@@ -158,7 +243,10 @@ type ReasoningCapabilities struct {
 }
 
 type Overrides struct {
-	Profile                   string
+	Profile string
+	// Provider and Small.Provider select another provider than the profile
+	// names (--provider, --small-provider).
+	Provider                  string
 	Model                     string
 	Small                     SmallModelConfig
 	BaseURL                   string
@@ -208,41 +296,99 @@ type Overrides struct {
 	ForgeBaseURLs map[model.ReviewMode]string
 }
 
-type defaultProfile struct {
-	name    string
-	profile Profile
+type defaultProvider struct {
+	name     string
+	provider Provider
 }
 
-var defaultProfiles = []defaultProfile{
+// defaultProviders are the built-in LLM endpoints. A config file overlays one
+// by its name, see mergeProviders.
+var defaultProviders = []defaultProvider{
 	{
-		name: DefaultProfileName,
-		profile: Profile{
+		name: DefaultFallbackProfileName,
+		provider: Provider{
 			BaseURL: "https://openrouter.ai/api/v1",
 			APIKey:  "$OPENROUTER_API_KEY",
 		},
 	},
 	{
 		name: "mittwald",
-		profile: Profile{
-			BaseURL:         "https://llm.aihosting.mittwald.de/v1",
-			Model:           "Qwen3.8-27B-NVFP4",
-			ReasoningEffort: "xhigh",
-			// Pre-declared so the serving stack is not re-probed on every fresh
-			// cache. Both models run on the same endpoint, so the primary and
-			// the @small model are matched by name from this one list.
-			SupportedModels: []ModelCapabilities{
+		provider: Provider{
+			BaseURL: "https://llm.aihosting.mittwald.de/v1",
+			APIKey:  "$MITTWALD_LLM_API_KEY",
+			// What is known about the models of this provider: the capabilities,
+			// so the serving stack is not re-probed on every fresh cache, and
+			// the request settings per reasoning effort. Choosing a model and
+			// an effort is enough, the settings follow; the profile itself sets
+			// none of them for that reason. The values are the ones the
+			// mittwald documentation gives for each model.
+			Models: []ModelCapabilities{
+				{
+					Model:      "DeepSeek-V4.1-Flash-1017",
+					Compatible: true,
+					Response:   true,
+					Reasoning: ReasoningCapabilities{
+						Traces: true,
+						// The endpoint also takes "medium" and "minimal", but
+						// serves them as "high" and "low": listing them would
+						// make the effort fallback repeat the same request.
+						// "none" turns thinking off, but the model then
+						// garbles the model check's bare "Reply exactly with
+						// ..." prompt, so the check does not pass it.
+						Efforts: []string{"high", "low"},
+					},
+					Tools:           true,
+					JSONSchema:      new(true),
+					JSONResponse:    new(true),
+					ToolsJSONSchema: new(false),
+					DefaultEffort:   "high",
+					Settings: []KnownSettings{
+						{
+							Temperature: new(1.0),
+							TopP:        new(1.0),
+						},
+					},
+				},
 				{
 					Model:      "Qwen3.8-27B-NVFP4",
 					Compatible: true,
 					Response:   true,
 					Reasoning: ReasoningCapabilities{
 						Traces:  true,
-						Efforts: []string{"xhigh", "medium", "low"},
+						Efforts: []string{"xhigh", "high", "medium", "low", "none"},
 					},
 					Tools:           true,
 					JSONSchema:      new(true),
 					JSONResponse:    new(true),
 					ToolsJSONSchema: new(false),
+					DefaultEffort:   "xhigh",
+					Settings: []KnownSettings{
+						{
+							Efforts:           []string{"xhigh", "high", "medium", "low"},
+							Temperature:       new(1.0),
+							TopP:              new(0.95),
+							TopK:              new(20),
+							MinP:              new(0.0),
+							PresencePenalty:   new(0.0),
+							RepetitionPenalty: new(1.0),
+						},
+						{
+							// Thinking off. Only enable_thinking turns it off;
+							// the server defaults are the thinking-mode values.
+							Efforts:           []string{"none"},
+							Temperature:       new(0.7),
+							TopP:              new(0.8),
+							TopK:              new(20),
+							MinP:              new(0.0),
+							PresencePenalty:   new(1.5),
+							RepetitionPenalty: new(1.0),
+							ExtraBody: map[string]any{
+								"chat_template_kwargs": map[string]any{
+									"enable_thinking": false,
+								},
+							},
+						},
+					},
 				},
 				{
 					Model:      "Qwen3.6-35B-A3B-FP8",
@@ -256,74 +402,130 @@ var defaultProfiles = []defaultProfile{
 					JSONSchema:      new(true),
 					JSONResponse:    new(true),
 					ToolsJSONSchema: new(false),
-				},
-			},
-			Temperature:       new(1.0),
-			TopP:              new(0.95),
-			TopK:              new(20),
-			MinP:              new(0.0),
-			PresencePenalty:   new(0.0),
-			RepetitionPenalty: new(1.0),
-			Small: SmallModelConfig{
-				Model:           "Qwen3.6-35B-A3B-FP8",
-				ReasoningEffort: "none",
-				Temperature:     new(0.7),
-				TopP:            new(1.0),
-				TopK:            new(40),
-				PresencePenalty: new(2.0),
-				ExtraBody: map[string]any{
-					"chat_template_kwargs": map[string]any{
-						"enable_thinking": false,
+					DefaultEffort:   "none",
+					Settings: []KnownSettings{
+						{
+							Efforts:           []string{"none"},
+							Temperature:       new(0.7),
+							TopP:              new(1.0),
+							TopK:              new(40),
+							MinP:              new(0.0),
+							PresencePenalty:   new(2.0),
+							RepetitionPenalty: new(1.0),
+							ExtraBody: map[string]any{
+								"chat_template_kwargs": map[string]any{
+									"enable_thinking": false,
+								},
+							},
+						},
 					},
 				},
 			},
-			APIKey: "$MITTWALD_LLM_API_KEY",
 		},
 	},
 	{
 		name: "mistral",
-		profile: Profile{
+		provider: Provider{
 			BaseURL: "https://api.mistral.ai/v1",
-			Model:   "mistral-small-latest",
 			APIKey:  "$MISTRAL_API_KEY",
 		},
 	},
 	{
 		name: "deepseek",
-		profile: Profile{
+		provider: Provider{
 			BaseURL: "https://api.deepseek.com",
-			Model:   "deepseek-v4-flash",
 			APIKey:  "$DEEPSEEK_API_KEY",
 		},
 	},
 	{
 		name: "alibaba-cloud",
-		profile: Profile{
+		provider: Provider{
 			BaseURL: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
-			Model:   "qwen-plus",
 			APIKey:  "$DASHSCOPE_API_KEY",
 		},
 	},
 	{
 		name: "nvidia",
+		provider: Provider{
+			BaseURL: "https://integrate.api.nvidia.com/v1",
+			APIKey:  "$NVIDIA_API_KEY",
+		},
+	},
+}
+
+type defaultProfile struct {
+	name    string
+	profile Profile
+}
+
+var defaultProfiles = []defaultProfile{
+	{
+		name: DefaultProfileName,
 		profile: Profile{
-			BaseURL:   "https://integrate.api.nvidia.com/v1",
-			Model:     "",
-			APIKey:    "$NVIDIA_API_KEY",
+			Provider: DefaultFallbackProfileName,
+		},
+	},
+	{
+		name: "mittwald",
+		profile: Profile{
+			Provider: "mittwald",
+			Model:    "DeepSeek-V4.1-Flash-1017",
+			// The profile names models and one effort only: the request
+			// settings are the ones the provider knows for them.
+			Small: SmallModelConfig{
+				Model:           "Qwen3.8-27B-NVFP4",
+				ReasoningEffort: "none",
+			},
+		},
+	},
+	{
+		name: "mistral",
+		profile: Profile{
+			Provider: "mistral",
+			Model:    "mistral-small-latest",
+		},
+	},
+	{
+		name: "deepseek",
+		profile: Profile{
+			Provider: "deepseek",
+			Model:    "deepseek-v4-flash",
+		},
+	},
+	{
+		name: "alibaba-cloud",
+		profile: Profile{
+			Provider: "alibaba-cloud",
+			Model:    "qwen-plus",
+		},
+	},
+	{
+		name: "nvidia",
+		profile: Profile{
+			Provider:  "nvidia",
 			MaxTokens: new(16384),
 		},
 	},
 }
 
+// DefaultConfig returns the built-in providers and profiles, each profile
+// already bound to its provider.
 func DefaultConfig() *Config {
+	providers := make(map[string]Provider, len(defaultProviders))
+	for _, entry := range defaultProviders {
+		providers[entry.name] = cloneProvider(entry.provider)
+	}
 	profiles := make(map[string]Profile, len(defaultProfiles))
 	for _, entry := range defaultProfiles {
 		profiles[entry.name] = cloneProfile(entry.profile)
 	}
-	return &Config{
+	cfg := &Config{
 		ActiveProfile: DefaultProfileName,
+		Providers:     providers,
 		Profiles:      profiles,
 	}
+	bindAllProfiles(cfg)
+	return cfg
 }
 
 func cloneProfile(profile Profile) Profile {
@@ -358,6 +560,7 @@ func cloneProfile(profile Profile) Profile {
 	profile.ExtraBody = cloneMap(profile.ExtraBody)
 	profile.Small = cloneSmallModelConfig(profile.Small)
 	profile.SupportedModels = cloneSupportedModels(profile.SupportedModels)
+	profile.derived = cloneModelSettings(profile.derived)
 	profile.IncludePaths = slices.Clone(profile.IncludePaths)
 	profile.ExcludePaths = slices.Clone(profile.ExcludePaths)
 	profile.IncludeContent = slices.Clone(profile.IncludeContent)
@@ -398,10 +601,14 @@ func cloneSmallModelConfig(small SmallModelConfig) SmallModelConfig {
 		small.RepetitionPenalty = &value
 	}
 	small.ExtraBody = cloneMap(small.ExtraBody)
+	small.own.Models = cloneSupportedModels(small.own.Models)
 	return small
 }
 
 func mergeSmallModelConfig(base, override SmallModelConfig) SmallModelConfig {
+	if override.Provider != "" {
+		base.Provider = override.Provider
+	}
 	if override.Model != "" {
 		base.Model = override.Model
 	}
@@ -445,56 +652,52 @@ func mergeSmallModelConfig(base, override SmallModelConfig) SmallModelConfig {
 // every consumer sees one ordinary Profile for the "@small" model. Unset small
 // fields keep the primary value.
 //
-// The small config may carry its own endpoint. When it resolves to a different
-// base URL than the primary, the profile's supported_models is dropped: that
-// list is matched by model name only (modelcheck.FindProfileCapabilityFor) and
-// describes what the PRIMARY serving stack can do, so keeping it would let a
-// declared capability satisfy a probe for a completely different endpoint.
-// Declare a second profile if a foreign small endpoint needs pre-declared
-// capabilities.
+// The small config may name its own provider. The flattened profile then runs
+// on that provider's endpoint with that provider's key, and what is known about
+// models is what that provider knows: capabilities and request settings belong
+// to a model on an endpoint, and are matched by model name only
+// (modelcheck.FindProfileCapabilityFor), so the primary provider's list must
+// not answer for another endpoint. The same holds for a small base URL given
+// for one run that differs from the provider's.
+//
+// When the small model is another model, runs at another effort, or runs on
+// another provider, the settings derived for the primary model are therefore
+// taken out again, and those known for the small model at its effort apply in
+// their place. The small block and the settings the profile gives explicitly
+// outrank both.
 func EffectiveSmallProfile(profile Profile) Profile {
 	profile = cloneProfile(profile)
 	small := profile.Small
-	if small.Model != "" {
-		profile.Model = small.Model
-	}
-	if small.BaseURL != "" && !model.SameEndpoint(small.BaseURL, profile.BaseURL) {
-		profile.SupportedModels = nil
+	if small.own.bound {
+		profile.Provider = small.Provider
+		profile.BaseURL = small.own.BaseURL
+		profile.APIKey = small.own.APIKey
+		profile.SupportedModels = cloneSupportedModels(small.own.Models)
 	}
 	if small.BaseURL != "" {
-		profile.BaseURL = small.BaseURL
+		overrideProfileBaseURL(&profile, small.BaseURL)
 	}
 	if small.APIKey != "" {
 		profile.APIKey = small.APIKey
 	}
-	if small.MaxTokens != nil {
-		profile.MaxTokens = small.MaxTokens
-	}
-	if small.Temperature != nil {
-		profile.Temperature = small.Temperature
-	}
-	if small.TopP != nil {
-		profile.TopP = small.TopP
-	}
-	if small.TopK != nil {
-		profile.TopK = small.TopK
-	}
-	if small.MinP != nil {
-		profile.MinP = small.MinP
-	}
-	if small.PresencePenalty != nil {
-		profile.PresencePenalty = small.PresencePenalty
-	}
-	if small.RepetitionPenalty != nil {
-		profile.RepetitionPenalty = small.RepetitionPenalty
-	}
-	if small.ExtraBody != nil {
-		profile.ExtraBody = small.ExtraBody
+	if small.Model != "" {
+		profile.Model = small.Model
 	}
 	if small.ReasoningEffort != "" {
-		profile.ReasoningEffort = small.ReasoningEffort
+		profile = profile.WithReasoningEffort(small.ReasoningEffort)
+	} else {
+		profile = resolveKnownSettings(profile, false)
 	}
-	return profile
+	return profile.WithSettings(ModelSettings{
+		MaxTokens:         small.MaxTokens,
+		Temperature:       small.Temperature,
+		TopP:              small.TopP,
+		TopK:              small.TopK,
+		MinP:              small.MinP,
+		PresencePenalty:   small.PresencePenalty,
+		RepetitionPenalty: small.RepetitionPenalty,
+		ExtraBody:         small.ExtraBody,
+	})
 }
 
 func cloneSupportedModels(models []ModelCapabilities) []ModelCapabilities {
@@ -517,6 +720,7 @@ func cloneSupportedModels(models []ModelCapabilities) []ModelCapabilities {
 			value := *model.ToolsJSONSchema
 			cloned[i].ToolsJSONSchema = &value
 		}
+		cloned[i].Settings = cloneKnownSettings(model.Settings)
 	}
 	return cloned
 }
@@ -553,14 +757,18 @@ func cloneValue(value any) any {
 // the SCM credentials and the diff format) can tolerate them via errors.Is
 // while every genuine configuration error still fails the run.
 var (
-	ErrNoModel   = errors.New("config: no model specified; set model in profile or pass --model")
-	ErrNoBaseURL = errors.New("config: no base URL specified; set base URL in profile or pass --base-url")
+	ErrNoModel    = errors.New("config: no model specified; set model in profile or pass --model")
+	ErrNoBaseURL  = errors.New("config: no base URL specified; set base_url in the profile's provider or pass --base-url")
+	ErrNoProvider = errors.New("config: no provider specified; set provider in profile or pass --provider")
+	// ErrNoSmallBaseURL reports a small model whose own provider has no
+	// endpoint, so that "@small" steps could not send a request.
+	ErrNoSmallBaseURL = errors.New("config: the provider of the small model has no base URL; set base_url in that provider or pass --small-base-url")
 )
 
 // IsMissingLLMEndpoint reports whether err only says that no LLM endpoint is
 // configured, leaving the rest of the profile usable.
 func IsMissingLLMEndpoint(err error) bool {
-	return errors.Is(err, ErrNoModel) || errors.Is(err, ErrNoBaseURL)
+	return errors.Is(err, ErrNoModel) || errors.Is(err, ErrNoBaseURL) || errors.Is(err, ErrNoProvider) || errors.Is(err, ErrNoSmallBaseURL)
 }
 
 func Load(path string, overrides Overrides) (*Config, Profile, error) {
@@ -600,20 +808,31 @@ func Load(path string, overrides Overrides) (*Config, Profile, error) {
 	// map, which would materialize an unknown name as an empty profile and
 	// report a misspelled --profile / NICKPIT_PROFILE as a missing model or base
 	// URL instead of the name that was never defined.
-	if _, err := ResolveProfile(cfg, resolvedProfile); err != nil {
-		return nil, Profile{}, err
-	}
-	if err := applyEnv(cfg, resolvedProfile); err != nil {
-		return nil, Profile{}, err
-	}
-
 	profile, err := ResolveProfile(cfg, resolvedProfile)
 	if err != nil {
 		return nil, Profile{}, err
 	}
-	profile, err = applyOverrides(profile, overrides)
+	// The provider is chosen first, by name, and bound before any value-level
+	// override: --base-url and --api-key then override the endpoint of the
+	// provider that is actually in use.
+	profile = selectProviders(profile, overrides)
+	profile, providerErr := bindProviders(cfg.Providers, profile)
+	if providerErr != nil && !errors.Is(providerErr, ErrNoProvider) {
+		return nil, Profile{}, fmt.Errorf("config: profile %q: %w", activeProfile, providerErr)
+	}
+	cfg.Profiles[resolvedProfile] = profile
+	if err := applyEnv(cfg, resolvedProfile); err != nil {
+		return nil, Profile{}, err
+	}
+
+	profile, err = applyOverrides(cfg.Profiles[resolvedProfile], overrides)
 	if err != nil && !IsMissingLLMEndpoint(err) {
 		return nil, Profile{}, err
+	}
+	// A profile without a provider has no LLM endpoint at all, which says more
+	// than the missing model or base URL that follows from it.
+	if providerErr != nil {
+		err = fmt.Errorf("config: profile %q: %w", activeProfile, providerErr)
 	}
 	cfg.ActiveProfile = activeProfile
 	cfg.Profiles[activeProfile] = profile
@@ -640,9 +859,39 @@ func loadFile(cfg *Config, path string) (bool, error) {
 		return false, fmt.Errorf("config: reading %s: %w", path, err)
 	}
 
-	expanded := os.ExpandEnv(string(data))
+	// A file from before providers is migrated as it is written, with its
+	// ${VAR} references intact, and replaced on disk. One whose profiles take
+	// shape only after the references are expanded, whose layout would depend
+	// on what a variable holds today, or whose profiles share keys through
+	// anchors, is migrated for this run only.
+	rewritten := false
+	notRewritten := "those keys appear only after ${VAR} expansion"
+	var manual *manualMigration
+	migrated, changed, err := migrateLegacyConfig(data, true)
+	switch {
+	case errors.As(err, &manual):
+		notRewritten = manual.Error() + "; move the endpoints to providers by hand"
+	case err != nil:
+		return false, fmt.Errorf("config: migrating %s: %w", path, err)
+	case changed:
+		cfg.Notices = append(cfg.Notices, rewriteMigratedConfig(path, data, migrated))
+		data = migrated
+		rewritten = true
+	}
+	expanded := []byte(os.ExpandEnv(string(data)))
+	migrated, changed, err = migrateLegacyConfig(expanded, false)
+	if err != nil {
+		return false, fmt.Errorf("config: migrating %s: %w", path, err)
+	}
+	if changed {
+		expanded = migrated
+		if !rewritten {
+			cfg.Notices = append(cfg.Notices, fmt.Sprintf("config: %s keeps base_url, api_key or supported_models in a profile; they moved to providers. The file was read as migrated but not rewritten: %s", path, notRewritten))
+		}
+	}
+
 	var root yaml.Node
-	if err := yaml.Unmarshal([]byte(expanded), &root); err != nil {
+	if err := yaml.Unmarshal(expanded, &root); err != nil {
 		return false, fmt.Errorf("config: parsing %s: %w", path, err)
 	}
 	if len(root.Content) == 0 {
@@ -660,10 +909,15 @@ func loadFile(cfg *Config, path string) (bool, error) {
 	if fileCfg.ActiveProfile != "" {
 		cfg.ActiveProfile = fileCfg.ActiveProfile
 	}
+	for name, provider := range fileCfg.Providers {
+		cfg.Providers[name] = mergeProviders(cfg.Providers[name], provider)
+	}
 	for name, profile := range fileCfg.Profiles {
 		base := cfg.Profiles[name]
 		cfg.Profiles[name] = mergeProfiles(base, profile)
 	}
+	// The file may have changed a provider or the provider a profile names.
+	bindAllProfiles(cfg)
 	return true, nil
 }
 
@@ -891,7 +1145,11 @@ func applyOverrides(profile Profile, overrides Overrides) (Profile, error) {
 	if overrides.Model != "" {
 		profile.Model = overrides.Model
 	}
-	profile.Small = mergeSmallModelConfig(profile.Small, overrides.Small)
+	// The small provider is bound by now (selectProviders): only the values
+	// that override it are merged here.
+	smallOverrides := overrides.Small
+	smallOverrides.Provider = ""
+	profile.Small = mergeSmallModelConfig(profile.Small, smallOverrides)
 	if overrides.BaseURL != "" {
 		overrideProfileBaseURL(&profile, overrides.BaseURL)
 	}
@@ -1115,15 +1373,18 @@ func UsableTimeBudgetScale(factor float64) bool {
 
 func normalizeProfile(profile Profile) (Profile, error) {
 	profile.APIKey = expandEnvReference(profile.APIKey)
-	// The small key gets the same treatment as the primary one. The small
-	// base_url deliberately does not: neither does the primary base_url, and a
-	// config file's ${VAR} is already expanded when the file is read.
+	// The small keys get the same treatment as the primary one: the key of a
+	// provider the small model names, and a key given for one run. Base URLs
+	// deliberately do not, and a config file's ${VAR} is already expanded when
+	// the file is read.
 	profile.Small.APIKey = expandEnvReference(profile.Small.APIKey)
+	profile.Small.own.APIKey = expandEnvReference(profile.Small.own.APIKey)
 	profile.GitHubToken = expandEnvReference(profile.GitHubToken)
 	profile.GitLabToken = expandEnvReference(profile.GitLabToken)
 	profile.GitLabBaseURL = expandEnvReference(profile.GitLabBaseURL)
 	profile.ForgejoToken = expandEnvReference(profile.ForgejoToken)
 	profile.ForgejoBaseURL = expandEnvReference(profile.ForgejoBaseURL)
+	profile = resolveKnownSettings(profile, true)
 	profile = applyProfileDefaults(profile)
 	if profile.MaxOutputRetries < 0 {
 		return Profile{}, fmt.Errorf("config: max_output_retries must be non-negative")
@@ -1193,16 +1454,20 @@ func normalizeProfile(profile Profile) (Profile, error) {
 		return Profile{}, err
 	}
 	profile.DisableStyleGuides = disabledStyleGuides
-	// A small endpoint that differs from the primary one must bring its own key.
-	// Falling back to the primary key would send it to a foreign provider — the
-	// exact disclosure the chat session guard refuses elsewhere — so this is a
-	// hard error rather than a tolerated missing-endpoint condition: it means the
-	// configuration is wrong, not that no LLM is configured. It can only trigger
-	// when a small base_url was written explicitly, so profiles without one (all
-	// built-ins) are unaffected and non-LLM commands keep working.
-	if profile.Small.BaseURL != "" && !model.SameEndpoint(profile.Small.BaseURL, profile.BaseURL) && profile.Small.APIKey == "" {
-		return Profile{}, fmt.Errorf("config: small.base_url %q differs from the profile base_url %q but small.api_key is empty; set small.api_key (or --small-api-key / NICKPIT_SMALL_API_KEY) so the primary key is not sent to another provider",
-			profile.Small.BaseURL, profile.BaseURL)
+	// A small base URL given for one run that differs from the endpoint of the
+	// small model's provider must bring its own key. Falling back to the
+	// provider's key would send it to another host — the exact disclosure the
+	// chat session guard refuses elsewhere — so this is a hard error rather than
+	// a tolerated missing-endpoint condition: it means the invocation is wrong,
+	// not that no LLM is configured. A small model with a provider of its own
+	// needs no such check: it runs with that provider's key.
+	smallEndpoint := profile.BaseURL
+	if profile.Small.own.bound {
+		smallEndpoint = profile.Small.own.BaseURL
+	}
+	if profile.Small.BaseURL != "" && !model.SameEndpoint(profile.Small.BaseURL, smallEndpoint) && profile.Small.APIKey == "" {
+		return Profile{}, fmt.Errorf("config: the small base URL %q differs from the base URL %q of the small model's provider but no small API key is given; pass --small-api-key or set NICKPIT_SMALL_API_KEY so the provider's key is not sent to another host",
+			profile.Small.BaseURL, smallEndpoint)
 	}
 	// The LLM endpoint is validated last, and unlike every check above it
 	// returns the normalized profile alongside the error: a command that never
@@ -1213,6 +1478,11 @@ func normalizeProfile(profile Profile) (Profile, error) {
 	}
 	if profile.BaseURL == "" {
 		return profile, ErrNoBaseURL
+	}
+	// A small model on the profile's provider has the endpoint checked above.
+	// One on a provider of its own needs that provider's.
+	if profile.Small.own.bound && profile.Small.own.BaseURL == "" && profile.Small.BaseURL == "" {
+		return profile, fmt.Errorf("%w (small.provider %q)", ErrNoSmallBaseURL, profile.Small.Provider)
 	}
 	return profile, nil
 }
@@ -1387,9 +1657,28 @@ func expandPath(path string) string {
 	return path
 }
 
+// markConfiguredFields records which keys the file wrote, for the fields where
+// a written zero or empty value differs from an unset one. A key that arrives
+// through a YAML alias or merge key is written like any other, so those are
+// resolved first.
 func markConfiguredFields(root *yaml.Node, cfg *Config) error {
 	if root == nil {
 		return nil
+	}
+	if usesAnchors(root) {
+		budget := maxResolvedNodes
+		root = resolveAnchors(root, &budget, 0)
+		if budget < 0 {
+			return errors.New("the config expands to too many nodes through YAML anchors")
+		}
+	}
+	if providers := mappingValue(root, "providers"); providers != nil && providers.Kind == yaml.MappingNode {
+		for i := 0; i+1 < len(providers.Content); i += 2 {
+			name := providers.Content[i].Value
+			provider := cfg.Providers[name]
+			provider.APIKeyConfigured = mappingValue(providers.Content[i+1], "api_key") != nil
+			cfg.Providers[name] = provider
+		}
 	}
 	profiles := mappingValue(root, "profiles")
 	if profiles == nil || profiles.Kind != yaml.MappingNode {
@@ -1403,7 +1692,6 @@ func markConfiguredFields(root *yaml.Node, cfg *Config) error {
 		profile.MaxContextTokensConfigured = mappingValue(profileNode, "max_context_tokens") != nil
 		profile.MaxRequestBytesConfigured = mappingValue(profileNode, "max_request_bytes") != nil
 		profile.MaxToolResultPercentConfigured = mappingValue(profileNode, "max_tool_result_percent") != nil
-		profile.APIKeyConfigured = mappingValue(profileNode, "api_key") != nil
 		profile.MaxToolCallsConfigured = mappingValue(profileNode, "max_tool_calls") != nil
 		profile.MaxDuplicateToolCallsConfigured = mappingValue(profileNode, "max_duplicate_tool_calls") != nil
 		profile.MaxOutputRetriesConfigured = mappingValue(profileNode, "max_output_retries") != nil

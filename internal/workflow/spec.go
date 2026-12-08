@@ -27,9 +27,10 @@ const SpecVersion = 1
 
 // SmallModelAlias selects profile.small for a step. Unset small fields
 // intentionally fall back to the profile's primary model config. That includes
-// the endpoint: a profile.small carrying its own base_url/api_key routes the
-// step's requests to a second LLM endpoint, while a step's own config: block
-// still cannot set an endpoint (see StepOverride).
+// the provider: a profile.small naming its own provider routes the step's
+// requests to a second LLM endpoint, while a step's own config: block cannot
+// name a provider or an endpoint (see StepOverride). A workflow reaches
+// providers through the profile only.
 const SmallModelAlias = "@small"
 
 // Step type identifiers. Steps that operate on a single reviewer vector are
@@ -193,12 +194,11 @@ func (s StepEntry) LaneSteps() []StepEntry {
 // distinguishable from an explicit zero — an unset field inherits the
 // CLI/config/profile value, exactly as a normal review does.
 //
-// Only parameters that take effect per step are exposed. base_url, api_key and
-// the rate-limit delay are intentionally omitted: clients are constructed once
-// per run from the profile, so those cannot vary per step. The one way to reach
-// a second endpoint is model: "@small" with a profile.small that carries its own
-// base_url/api_key — an endpoint the run knows about up front, not a new one per
-// step.
+// Only parameters that take effect per step are exposed. The provider and the
+// rate-limit delay are intentionally omitted: clients are constructed once per
+// run from the profile, so those cannot vary per step. The one way to reach a
+// second endpoint is model: "@small" with a profile.small that names its own
+// provider — an endpoint the run knows about up front, not a new one per step.
 type StepOverride struct {
 	// Model parameters (apply to the step's engine clone).
 	Model             *string        `yaml:"model"`
@@ -433,39 +433,22 @@ func (o *StepOverride) Resolve(p config.Profile, req model.ReviewRequest) (confi
 	if o.Model != nil {
 		p = resolveModelAlias(p, *o.Model)
 	}
-	if o.Temperature != nil {
-		v := *o.Temperature
-		p.Temperature = &v
+	// Explicit request settings: they outrank what the profile declares for a
+	// model, also for a model that a nested override selects later.
+	explicit := config.ModelSettings{
+		MaxTokens:         o.MaxTokens,
+		Temperature:       o.Temperature,
+		TopP:              o.TopP,
+		TopK:              o.TopK,
+		MinP:              o.MinP,
+		PresencePenalty:   o.PresencePenalty,
+		RepetitionPenalty: o.RepetitionPenalty,
+		ExtraBody:         o.ExtraBody,
 	}
-	if o.TopP != nil {
-		v := *o.TopP
-		p.TopP = &v
-	}
-	if o.TopK != nil {
-		v := *o.TopK
-		p.TopK = &v
-	}
-	if o.MinP != nil {
-		v := *o.MinP
-		p.MinP = &v
-	}
-	if o.PresencePenalty != nil {
-		v := *o.PresencePenalty
-		p.PresencePenalty = &v
-	}
-	if o.RepetitionPenalty != nil {
-		v := *o.RepetitionPenalty
-		p.RepetitionPenalty = &v
-	}
-	if o.MaxTokens != nil {
-		v := *o.MaxTokens
-		p.MaxTokens = &v
-	}
-	if o.ExtraBody != nil {
-		p.ExtraBody = o.ExtraBody
-	}
+	p = p.WithSettings(explicit)
 	if o.ReasoningEffort != nil {
-		p.ReasoningEffort = *o.ReasoningEffort
+		// An empty effort is a value too: the request then names none.
+		p = p.WithReasoningEffort(*o.ReasoningEffort)
 	}
 	if o.MaxToolCalls != nil {
 		p.MaxToolCalls = *o.MaxToolCalls
@@ -536,39 +519,22 @@ func (o *AgentOverride) Resolve(p config.Profile, req model.ReviewRequest) (conf
 	if o.Model != nil {
 		p = resolveModelAlias(p, *o.Model)
 	}
-	if o.Temperature != nil {
-		v := *o.Temperature
-		p.Temperature = &v
+	// Explicit request settings: they outrank what the profile declares for a
+	// model, also for a model that a nested override selects later.
+	explicit := config.ModelSettings{
+		MaxTokens:         o.MaxTokens,
+		Temperature:       o.Temperature,
+		TopP:              o.TopP,
+		TopK:              o.TopK,
+		MinP:              o.MinP,
+		PresencePenalty:   o.PresencePenalty,
+		RepetitionPenalty: o.RepetitionPenalty,
+		ExtraBody:         o.ExtraBody,
 	}
-	if o.TopP != nil {
-		v := *o.TopP
-		p.TopP = &v
-	}
-	if o.TopK != nil {
-		v := *o.TopK
-		p.TopK = &v
-	}
-	if o.MinP != nil {
-		v := *o.MinP
-		p.MinP = &v
-	}
-	if o.PresencePenalty != nil {
-		v := *o.PresencePenalty
-		p.PresencePenalty = &v
-	}
-	if o.RepetitionPenalty != nil {
-		v := *o.RepetitionPenalty
-		p.RepetitionPenalty = &v
-	}
-	if o.MaxTokens != nil {
-		v := *o.MaxTokens
-		p.MaxTokens = &v
-	}
-	if o.ExtraBody != nil {
-		p.ExtraBody = o.ExtraBody
-	}
+	p = p.WithSettings(explicit)
 	if o.ReasoningEffort != nil {
-		p.ReasoningEffort = *o.ReasoningEffort
+		// An empty effort is a value too: the request then names none.
+		p = p.WithReasoningEffort(*o.ReasoningEffort)
 	}
 	if o.MaxToolCalls != nil {
 		p.MaxToolCalls = *o.MaxToolCalls
@@ -603,8 +569,9 @@ func (o *AgentOverride) Resolve(p config.Profile, req model.ReviewRequest) (conf
 
 // resolveModelAlias applies a step's or internal agent's `model:` value to the
 // profile in effect. "@small" flattens the small config onto it, endpoint
-// included; any other value replaces only the model name and therefore keeps the
-// endpoint it inherited. Inside an "@small" step that means a named model is sent
+// included; any other value replaces the model name, with the request settings
+// the profile declares for that model, and keeps the endpoint it inherited.
+// Inside an "@small" step that means a named model is sent
 // to the small endpoint — the same rule the capability requirements classify by
 // (see agentUsesSmall) — so a model that only the primary provider serves needs a
 // step of its own rather than a nested override.
@@ -612,16 +579,15 @@ func resolveModelAlias(p config.Profile, model string) config.Profile {
 	if strings.TrimSpace(model) == SmallModelAlias {
 		return config.EffectiveSmallProfile(p)
 	}
-	p.Model = model
-	return p
+	return p.WithModel(model)
 }
 
 // DefaultSpec is the embedded workflow that reproduces the tool's standard
 // review end to end: collect context, run the six vector reviewers concurrently,
-// verify, dedupe, merge, finalize, verdict, summarize. Most steps inherit the
-// active profile/request; final polish steps may carry cheap-model overrides. This is
-// the single spec the engine runs for an ordinary (no --spec/--step) review,
-// and the canonical full workflow shown to users.
+// verify, dedupe, merge, finalize, verdict, summarize. Every step inherits the
+// active profile/request, and none names a model: they all run on the
+// profile's. This is the single spec the engine runs for an ordinary (no
+// --spec/--step) review, and the canonical full workflow shown to users.
 //
 // It is parsed from the embedded workflows/default.yaml through the same loader
 // as any user-supplied spec, so the default is a real spec artifact rather than

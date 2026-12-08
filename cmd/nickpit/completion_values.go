@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -32,6 +34,11 @@ func registerRootCompletions(root *cobra.Command, a *app) {
 	_ = root.RegisterFlagCompletionFunc("profile", func(_ *cobra.Command, _ []string, prefix string) ([]string, cobra.ShellCompDirective) {
 		return cobrax.CompletePrefix(a.profileCompletions(), prefix)
 	})
+	for _, flag := range []string{"provider", "small-provider"} {
+		_ = root.RegisterFlagCompletionFunc(flag, func(_ *cobra.Command, _ []string, prefix string) ([]string, cobra.ShellCompDirective) {
+			return cobrax.CompletePrefix(a.providerCompletions(), prefix)
+		})
+	}
 
 	_ = root.MarkPersistentFlagDirname("workdir")
 	_ = root.MarkPersistentFlagDirname("session-dir")
@@ -69,7 +76,28 @@ func workflowStepCompletions() []string {
 }
 
 func (a *app) profileCompletions() []string {
+	profiles, _ := a.configSectionNames()
+	return profiles
+}
+
+func (a *app) providerCompletions() []string {
+	_, providers := a.configSectionNames()
+	return providers
+}
+
+// configSectionNames returns the names of the profiles and of the providers:
+// the built-in ones and those of the config file. The file is only read, never
+// migrated: completion must not change it.
+func (a *app) configSectionNames() (profiles, providers []string) {
 	cfg := config.DefaultConfig()
+	profileSet := make(map[string]bool, len(cfg.Profiles))
+	for name := range cfg.Profiles {
+		profileSet[name] = true
+	}
+	providerSet := make(map[string]bool, len(cfg.Providers))
+	for name := range cfg.Providers {
+		providerSet[name] = true
+	}
 	path := a.configPath
 	if strings.TrimSpace(path) == "" {
 		path = config.DefaultConfigPath
@@ -79,22 +107,19 @@ func (a *app) profileCompletions() []string {
 	}
 	if data, err := os.ReadFile(path); err == nil {
 		var local struct {
-			Profiles map[string]yaml.Node `yaml:"profiles"`
+			Profiles  map[string]yaml.Node `yaml:"profiles"`
+			Providers map[string]yaml.Node `yaml:"providers"`
 		}
 		if yaml.Unmarshal(data, &local) == nil {
 			for name := range local.Profiles {
-				if _, exists := cfg.Profiles[name]; !exists {
-					cfg.Profiles[name] = config.Profile{}
-				}
+				profileSet[name] = true
+			}
+			for name := range local.Providers {
+				providerSet[name] = true
 			}
 		}
 	}
-	names := make([]string, 0, len(cfg.Profiles))
-	for name := range cfg.Profiles {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	return names
+	return slices.Sorted(maps.Keys(profileSet)), slices.Sorted(maps.Keys(providerSet))
 }
 
 func registerGitRefCompletion(cmd *cobra.Command, flag string, a *app, includeCommits bool) {

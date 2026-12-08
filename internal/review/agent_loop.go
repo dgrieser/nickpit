@@ -128,6 +128,7 @@ func (e *Engine) runAgentLoopCore(ctx context.Context, req agentLoopRequest) (re
 		ExtraBody:         req.ExtraBody,
 		ParallelToolCalls: req.ParallelToolCalls,
 		ReasoningEffort:   req.ReasoningEffort,
+		EffortSettings:    effortSettings(e.config),
 		ReasoningSink:     req.ReasoningSink,
 		MaxReasoning:      time.Duration(req.MaxReasoningSeconds) * time.Second,
 		Finalize:          req.Finalize,

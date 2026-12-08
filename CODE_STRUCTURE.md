@@ -19,9 +19,11 @@ This document maps the production Go code. Test files live beside the code they 
 ## Configuration
 
 - `internal/config/config.go`: Loads and merges config files, environment variables, profiles, defaults, and CLI overrides.
+- `internal/config/known_settings.go`: Resolves the request settings a profile's provider knows per model and reasoning effort (`providers.<name>.models[].settings`), and re-resolves them when the model or the effort changes (`Profile.WithModel`, `WithReasoningEffort`, `WithSettings`).
+- `internal/config/migrate.go`: Migrates a config file from before providers (`base_url`, `api_key`, `supported_models` in a profile) to the providers layout, on the YAML nodes, and rewrites the file with a backup.
 - `internal/config/example.go`: Provides the checked-in example config text.
 - `internal/config/generate.go`: Shared helpers for generator commands.
-- `internal/config/profiles.go`: Profile resolution (`ResolveProfile`) and profile merging (`mergeProfiles`); the built-in provider profiles live in `config.go` (`defaultProfiles`).
+- `internal/config/profiles.go`: Profile resolution (`ResolveProfile`), profile and provider merging (`mergeProfiles`, `mergeProviders`), and binding a profile to the provider it names (`selectProviders`, `bindProviders`); the built-in providers and profiles live in `config.go` (`defaultProviders`, `defaultProfiles`).
 - `internal/config/configtest/configtest.go`: Test-only helper that clears every config-influencing environment variable, shared by the config and CLI test suites.
 
 ## Review Pipeline
