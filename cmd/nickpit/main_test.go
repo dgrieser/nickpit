@@ -35,7 +35,16 @@ import (
 
 func TestMain(m *testing.M) {
 	configtest.ClearAmbientEnv()
-	os.Exit(m.Run())
+	// A test that loads a config file from before providers migrates it, which
+	// keeps the previous version in the cache directory: not the user's.
+	cache, err := os.MkdirTemp("", "nickpit-test-cache-")
+	if err != nil {
+		panic(err)
+	}
+	_ = os.Setenv("NICKPIT_CACHE_DIR", cache)
+	code := m.Run()
+	_ = os.RemoveAll(cache)
+	os.Exit(code)
 }
 
 func TestLoadProfileRespectsExplicitZeroToolCallOverrides(t *testing.T) {

@@ -2,8 +2,11 @@ package config
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -551,9 +554,9 @@ func cloneNode(node *yaml.Node) *yaml.Node {
 }
 
 // rewriteMigratedConfig replaces the config file at path with its migrated
-// contents and keeps the previous ones beside it. It returns the notice to
-// show: the migration applies to the run either way, so a file that cannot be
-// written (a read-only mount) is not an error.
+// contents and keeps the previous ones in the backup directory. It returns the
+// notice to show: the migration applies to the run either way, so a file that
+// cannot be written (a read-only mount) is not an error.
 func rewriteMigratedConfig(path string, previous, migrated []byte) string {
 	backup, err := replaceConfigFile(path, previous, migrated)
 	if err != nil {
@@ -562,7 +565,7 @@ func rewriteMigratedConfig(path string, previous, migrated []byte) string {
 	return fmt.Sprintf("config: migrated %s to the providers layout; the previous version is kept as %s", path, backup)
 }
 
-func replaceConfigFile(path string, previous, migrated []byte) (backup string, err error) {
+func replaceConfigFile(path string, previous, migrated []byte) (string, error) {
 	// A linked config file is rewritten where it lives, the link stays.
 	target, err := filepath.EvalSymlinks(path)
 	if err != nil {
@@ -572,44 +575,81 @@ func replaceConfigFile(path string, previous, migrated []byte) (backup string, e
 	if err != nil {
 		return "", err
 	}
-	mode := info.Mode().Perm()
-	backup, err = writeConfigBackup(target, previous, mode)
-	if err != nil {
-		return "", err
+	// A file that cannot be rewritten (a read-only mount) gets no backup: a
+	// copy of it on every start would serve nothing.
+	if err := probeWritable(filepath.Dir(target)); err != nil {
+		return "", stableWriteError(target, err)
 	}
-	if err := fsx.WriteFile(target, migrated, mode); err != nil {
-		return "", err
+	backup, err := writeConfigBackup(target, previous)
+	if err != nil {
+		return "", fmt.Errorf("keeping the previous version: %w", err)
+	}
+	// The backup stays also when this write fails: another process that
+	// migrates the same contents may have reused it and rewritten its file.
+	if err := fsx.WriteFile(target, migrated, info.Mode().Perm()); err != nil {
+		return "", stableWriteError(target, err)
 	}
 	return backup, nil
 }
 
-// writeConfigBackup writes the previous contents to <target>.bak, or to the
-// first <target>.bak.N that is free. A backup that already holds exactly these
-// contents is reused: several processes may migrate the same file at once.
-func writeConfigBackup(target string, previous []byte, mode os.FileMode) (string, error) {
-	for i := range 100 {
-		backup := target + ".bak"
-		if i > 0 {
-			backup += "." + strconv.Itoa(i)
-		}
-		file, err := os.OpenFile(backup, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
-		if errors.Is(err, os.ErrExist) {
-			if existing, readErr := os.ReadFile(backup); readErr == nil && bytes.Equal(existing, previous) {
-				return backup, nil
-			}
-			continue
-		}
-		if err != nil {
-			return "", err
-		}
-		_, writeErr := file.Write(previous)
-		if closeErr := file.Close(); writeErr == nil {
-			writeErr = closeErr
-		}
-		if writeErr != nil {
-			return "", writeErr
-		}
+// probeWritable reports why no file can be created in dir, as fsx.WriteFile
+// has to for the rewrite.
+func probeWritable(dir string) error {
+	probe, err := os.CreateTemp(dir, ".tmp-")
+	if err != nil {
+		return err
+	}
+	name := probe.Name()
+	_ = probe.Close()
+	return os.Remove(name)
+}
+
+// stableWriteError names the config file instead of the temporary file a write
+// went through: the notice has to read the same on every load.
+func stableWriteError(target string, err error) error {
+	if pathErr, ok := errors.AsType[*fs.PathError](err); ok {
+		err = pathErr.Err
+	}
+	return fmt.Errorf("writing %s: %w", target, err)
+}
+
+// configBackupDir resolves where the previous version of a migrated config file
+// is kept: $NICKPIT_CACHE_DIR/config-backups when set, else
+// <user cache dir>/nickpit/config-backups.
+//
+// Not beside the file: a config file may hold keys and tokens, and a repository
+// that ignores .nickpit.yaml does not ignore a copy of it under another name.
+func configBackupDir() (string, error) {
+	if dir := strings.TrimSpace(os.Getenv("NICKPIT_CACHE_DIR")); dir != "" {
+		return filepath.Join(dir, "config-backups"), nil
+	}
+	dir, err := os.UserCacheDir()
+	if err != nil {
+		return "", fmt.Errorf("resolving user cache dir: %w", err)
+	}
+	return filepath.Join(dir, "nickpit", "config-backups"), nil
+}
+
+// writeConfigBackup writes the previous contents of the config file target to
+// the backup directory, readable by the user only. The name carries a hash of
+// the contents, so several processes that migrate the same file at once write
+// the same backup, and another version of the file gets another one. A backup
+// is never removed here: whoever wrote the same contents shares it.
+func writeConfigBackup(target string, previous []byte) (string, error) {
+	dir, err := configBackupDir()
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(previous)
+	backup := filepath.Join(dir, filepath.Base(target)+"."+hex.EncodeToString(sum[:6])+".bak")
+	if existing, err := os.ReadFile(backup); err == nil && bytes.Equal(existing, previous) {
 		return backup, nil
 	}
-	return "", fmt.Errorf("no free backup name beside %s", target)
+	if err := fsx.WriteFile(backup, previous, 0o600); err != nil {
+		return "", err
+	}
+	return backup, nil
 }

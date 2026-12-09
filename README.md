@@ -290,7 +290,7 @@ profiles:
 
 #### Migrating a config file from before providers
 
-Profiles used to hold `base_url`, `api_key` and `supported_models` themselves, and the `small` block its own `base_url` and `api_key`. The first run that finds such a file rewrites it to the layout above and keeps the previous version beside it as `<file>.bak`:
+Profiles used to hold `base_url`, `api_key` and `supported_models` themselves, and the `small` block its own `base_url` and `api_key`. The first run that finds such a file rewrites it to the layout above and keeps the previous version as `<file name>.<hash>.bak` in `config-backups` under the cache directory (`$NICKPIT_CACHE_DIR`, else `<user cache dir>/nickpit`), readable by you only. The copy is not written beside the file: it may hold keys, and a repository that ignores `.nickpit.yaml` does not ignore a copy under another name. The notice of that run names the copy:
 
 - A built-in profile that kept its built-in endpoint, or names its endpoint through a `${VAR}`, moves its keys onto the built-in provider it runs on. The reference keeps working as before: empty means the built-in endpoint.
 - Every other profile gets a provider of its own name (with a number appended if that name is taken).

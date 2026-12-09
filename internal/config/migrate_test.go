@@ -498,6 +498,38 @@ profiles:
 	}
 }
 
+// configBackups points the backup directory at a temporary one and returns a
+// function that lists the backups written there.
+func configBackups(t *testing.T) func() []string {
+	t.Helper()
+	cache := t.TempDir()
+	t.Setenv("NICKPIT_CACHE_DIR", cache)
+	return func() []string {
+		t.Helper()
+		files, err := filepath.Glob(filepath.Join(cache, "config-backups", "*"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return files
+	}
+}
+
+// assertNoCopyBeside fails when the directory of a config file holds anything
+// but that file: a copy of it there would not be covered by an ignore rule for
+// the config file.
+func assertNoCopyBeside(t *testing.T, path string) {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Dir(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if entry.Name() != filepath.Base(path) {
+			t.Fatalf("%s beside the config file", entry.Name())
+		}
+	}
+}
+
 const legacyConfigFile = `# before providers
 active_profile: custom
 profiles:
@@ -530,6 +562,7 @@ func assertLegacyProfile(t *testing.T, profile Profile) {
 
 func TestLoadMigratesLegacyConfigFile(t *testing.T) {
 	t.Setenv("NICKPIT_TEST_LEGACY_KEY", "resolved-key")
+	backups := configBackups(t)
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	if err := os.WriteFile(path, []byte(legacyConfigFile), 0o640); err != nil {
 		t.Fatal(err)
@@ -540,11 +573,18 @@ func TestLoadMigratesLegacyConfigFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertLegacyProfile(t, profile)
-	if len(cfg.Notices) != 1 || !strings.Contains(cfg.Notices[0], "migrated "+path) || !strings.Contains(cfg.Notices[0], path+".bak") {
+	written := backups()
+	if len(written) != 1 || !strings.HasPrefix(filepath.Base(written[0]), "config.yaml.") {
+		t.Fatalf("backups = %q", written)
+	}
+	if len(cfg.Notices) != 1 || !strings.Contains(cfg.Notices[0], "migrated "+path) || !strings.Contains(cfg.Notices[0], written[0]) {
 		t.Fatalf("notices = %q", cfg.Notices)
 	}
+	// The previous version may hold keys: it is kept away from the file,
+	// where an ignore rule for the config file would not cover it.
+	assertNoCopyBeside(t, path)
 
-	backup, err := os.ReadFile(path + ".bak")
+	backup, err := os.ReadFile(written[0])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -566,13 +606,13 @@ func TestLoadMigratesLegacyConfigFile(t *testing.T) {
 	if !strings.HasPrefix(text, "# before providers\n") {
 		t.Fatalf("rewritten file lost its comment:\n%s", text)
 	}
-	for _, file := range []string{path, path + ".bak"} {
+	for file, mode := range map[string]os.FileMode{path: 0o640, written[0]: 0o600} {
 		info, err := os.Stat(file)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if info.Mode().Perm() != 0o640 {
-			t.Fatalf("%s mode = %v, want the config file's 0640", file, info.Mode().Perm())
+		if info.Mode().Perm() != mode {
+			t.Fatalf("%s mode = %v, want %v", file, info.Mode().Perm(), mode)
 		}
 	}
 
@@ -586,8 +626,8 @@ func TestLoadMigratesLegacyConfigFile(t *testing.T) {
 	if len(cfg.Notices) != 0 {
 		t.Fatalf("notices on the second load = %q", cfg.Notices)
 	}
-	if _, err := os.Stat(path + ".bak.1"); !os.IsNotExist(err) {
-		t.Fatalf("second backup: %v", err)
+	if again := backups(); len(again) != 1 {
+		t.Fatalf("backups after the second load = %q", again)
 	}
 }
 
@@ -598,6 +638,7 @@ func TestLoadMigratesReadOnlyLegacyConfigInMemory(t *testing.T) {
 		t.Skip("root writes to a read-only directory")
 	}
 	t.Setenv("NICKPIT_TEST_LEGACY_KEY", "resolved-key")
+	backups := configBackups(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.yaml")
 	if err := os.WriteFile(path, []byte(legacyConfigFile), 0o644); err != nil {
@@ -625,11 +666,16 @@ func TestLoadMigratesReadOnlyLegacyConfigInMemory(t *testing.T) {
 	if string(data) != legacyConfigFile {
 		t.Fatalf("read-only config changed:\n%s", data)
 	}
+	// The file stays, so no copy of it stays either.
+	if written := backups(); len(written) != 0 {
+		t.Fatalf("backup of a file that was not rewritten: %q", written)
+	}
 }
 
 // A linked config file is rewritten where it lives; the link stays a link.
 func TestLoadMigratesLegacyConfigBehindSymlink(t *testing.T) {
 	t.Setenv("NICKPIT_TEST_LEGACY_KEY", "resolved-key")
+	backups := configBackups(t)
 	target := filepath.Join(t.TempDir(), "real.yaml")
 	if err := os.WriteFile(target, []byte(legacyConfigFile), 0o644); err != nil {
 		t.Fatal(err)
@@ -658,9 +704,10 @@ func TestLoadMigratesLegacyConfigBehindSymlink(t *testing.T) {
 	if !strings.Contains(string(data), "providers:") {
 		t.Fatalf("link target was not migrated:\n%s", data)
 	}
-	if _, err := os.Stat(target + ".bak"); err != nil {
-		t.Fatalf("backup beside the link target: %v", err)
+	if written := backups(); len(written) != 1 || !strings.HasPrefix(filepath.Base(written[0]), "real.yaml.") {
+		t.Fatalf("backups = %q, want one of the link target", written)
 	}
+	assertNoCopyBeside(t, target)
 }
 
 // A profile that takes shape only once its ${VAR} references are expanded
@@ -786,6 +833,7 @@ func TestLoadKeepsEnvDependentLegacyConfigFile(t *testing.T) {
 			}
 			legacy := "profiles:\n  custom:\n    model: some-model\n    base_url: " + base + "\n    api_key: primary-key\n    small:\n      model: small-model\n      " + tc.small + "\n"
 			path := writeConfig(t, legacy)
+			backups := configBackups(t)
 
 			cfg, profile, err := Load(path, Overrides{Profile: "custom"})
 			if err != nil {
@@ -805,8 +853,8 @@ func TestLoadKeepsEnvDependentLegacyConfigFile(t *testing.T) {
 			if string(data) != legacy {
 				t.Fatalf("config changed:\n%s", data)
 			}
-			if _, err := os.Stat(path + ".bak"); !os.IsNotExist(err) {
-				t.Fatalf("backup of a file that was not rewritten: %v", err)
+			if written := backups(); len(written) != 0 {
+				t.Fatalf("backup of a file that was not rewritten: %q", written)
 			}
 		})
 	}
