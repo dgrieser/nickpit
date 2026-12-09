@@ -132,7 +132,7 @@ func (a *app) completeChatFindingIDs(opts chatOptions, prefix string) ([]string,
 		if !filepath.IsAbs(path) {
 			path = filepath.Join(a.completionBaseDir(), path)
 		}
-		data, err := os.ReadFile(path)
+		data, err := os.ReadFile(path) //nolint:gosec // G304: the path is the user's own CLI argument or configuration
 		if err != nil {
 			return nil, cobra.ShellCompDirectiveNoFileComp
 		}

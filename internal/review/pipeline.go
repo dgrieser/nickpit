@@ -1063,7 +1063,7 @@ func loadFindingsFiles(paths []string) ([]injectedGroup, error) {
 }
 
 func loadFindingsFile(path string) (injectedGroup, error) {
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(path) //nolint:gosec // G304: a findings file named by the workflow the user chose
 	if err != nil {
 		return injectedGroup{}, fmt.Errorf("workflow: reading findings %s: %w", path, err)
 	}

@@ -317,7 +317,7 @@ func (s *LocalSource) ReadBaseFile(_ context.Context, _ model.ReviewRequest, pat
 	if !info.Mode().IsRegular() {
 		return nil, false, fmt.Errorf("git: %s is not a regular file", path)
 	}
-	file, err := os.Open(fullPath)
+	file, err := os.Open(fullPath) //nolint:gosec // G304: a path inside the repository, checked to be a regular file above
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, false, nil

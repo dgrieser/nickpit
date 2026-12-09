@@ -1,7 +1,7 @@
 package gitlab
 
 import (
-	"crypto/sha1"
+	"crypto/sha1" //nolint:gosec // G505: GitLab's line codes are defined as SHA-1 of the path; no security use
 	"fmt"
 
 	"github.com/dgrieser/nickpit/internal/model"
@@ -118,6 +118,6 @@ func newLinePoint(path string, loc reviewmd.LineLoc) linePoint {
 
 // lineCode mirrors GitLab's `<sha1(path)>_<old_line>_<new_line>` line identifier.
 func lineCode(path string, loc reviewmd.LineLoc) string {
-	sum := sha1.Sum([]byte(path))
+	sum := sha1.Sum([]byte(path)) //nolint:gosec // G401: GitLab's line codes are defined as SHA-1 of the path; no security use
 	return fmt.Sprintf("%x_%d_%d", sum, loc.OldLine, loc.NewLine)
 }

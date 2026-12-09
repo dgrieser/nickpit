@@ -105,7 +105,7 @@ func (a *app) configSectionNames() (profiles, providers []string) {
 	if !filepath.IsAbs(path) {
 		path = filepath.Join(a.completionBaseDir(), path)
 	}
-	if data, err := os.ReadFile(path); err == nil {
+	if data, err := os.ReadFile(path); err == nil { //nolint:gosec // G304: the path is the user's own CLI argument or configuration
 		var local struct {
 			Profiles  map[string]yaml.Node `yaml:"profiles"`
 			Providers map[string]yaml.Node `yaml:"providers"`
@@ -132,7 +132,7 @@ func (a *app) gitRefCompletions(includeCommits bool) []string {
 	base := a.completionBaseDir()
 	ctx, cancel := context.WithTimeout(context.Background(), 750*time.Millisecond)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "git", "-C", base, "for-each-ref", "--format=%(refname:short)", "refs/heads", "refs/remotes", "refs/tags")
+	cmd := exec.CommandContext(ctx, "git", "-C", base, "for-each-ref", "--format=%(refname:short)", "refs/heads", "refs/remotes", "refs/tags") //nolint:gosec // G204: the binary is the fixed "git"; arguments go to it as argv, never through a shell
 	data, err := cmd.Output()
 	if err != nil {
 		return nil
@@ -148,7 +148,7 @@ func (a *app) gitRefCompletions(includeCommits bool) []string {
 		values = append(values, line)
 	}
 	if includeCommits {
-		logCmd := exec.CommandContext(ctx, "git", "-C", base, "log", "-n", "50", "--pretty=format:%h%x09%s")
+		logCmd := exec.CommandContext(ctx, "git", "-C", base, "log", "-n", "50", "--pretty=format:%h%x09%s") //nolint:gosec // G204: the binary is the fixed "git"; arguments go to it as argv, never through a shell
 		if logData, logErr := logCmd.Output(); logErr == nil {
 			for line := range strings.SplitSeq(strings.TrimSpace(string(logData)), "\n") {
 				hash, _, _ := strings.Cut(line, "\t")

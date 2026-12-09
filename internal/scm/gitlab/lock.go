@@ -46,7 +46,7 @@ func (c *Client) lockMR(ctx context.Context, project string, iid int, nonblockin
 	if info, err := os.Lstat(name); err == nil && !info.Mode().IsRegular() {
 		return ctx, nil, fmt.Errorf("unsafe MR lock file")
 	}
-	f, err := os.OpenFile(name, os.O_CREATE|os.O_RDWR, 0600)
+	f, err := os.OpenFile(name, os.O_CREATE|os.O_RDWR, 0600) //nolint:gosec // G304: a hash-named file in the lock directory, checked to be private above
 	if err != nil {
 		return ctx, nil, err
 	}

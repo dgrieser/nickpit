@@ -278,7 +278,7 @@ func LoadServe(path string) (*ServeConfig, error) {
 	if path == "" {
 		path = DefaultServeConfigPath
 	}
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(path) //nolint:gosec // G304: the configuration path the operator chose
 	if err != nil {
 		return nil, fmt.Errorf("serve config: reading %s: %w", path, err)
 	}
@@ -321,7 +321,7 @@ func LoadServe(path string) (*ServeConfig, error) {
 // almost certainly a mis-mounted or mis-indented document, and silently
 // ignoring it would surface later as an unrelated "at least one group" error.
 func loadGroupsFile(path string) ([]ServeGroup, error) {
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(path) //nolint:gosec // G304: the configuration path the operator chose
 	if err != nil {
 		return nil, fmt.Errorf("groups file: reading %s: %w", path, err)
 	}

@@ -5,12 +5,17 @@ package serve
 import (
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"syscall"
 )
 
 func validateJournalDirOwner(info fs.FileInfo) error {
-	return validateJournalDirOwnerAs(info, uint32(os.Geteuid()))
+	uid := os.Geteuid()
+	if uid < 0 || uint64(uid) > math.MaxUint32 {
+		return fmt.Errorf("effective uid %d out of range", uid)
+	}
+	return validateJournalDirOwnerAs(info, uint32(uid))
 }
 
 func validateJournalDirOwnerAs(info fs.FileInfo, want uint32) error {
