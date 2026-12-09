@@ -8,12 +8,15 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     go mod download
 COPY . .
 # .dockerignore excludes .git, so Go cannot stamp the revision itself: the build
-# identity has to be passed in (the Docker workflow supplies tag and SHA).
-# Unset, the binary reports "dev" with no commit.
+# identity has to be passed in (CI's go-container job supplies VERSION, the
+# release tag or else the short commit, and COMMIT). Only a version tag is kept
+# as the version; anything else builds as "dev", shown with COMMIT. Unset, the
+# binary reports "dev" with no commit.
 ARG VERSION=dev
 ARG COMMIT=""
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
+    case "$VERSION" in v[0-9]*) ;; *) VERSION=dev ;; esac; \
     CGO_ENABLED=0 go build -tags "grammar_subset,grammar_subset_python,grammar_subset_rust" -trimpath \
       -ldflags="-s -w -X github.com/mittwald/cli-kit/buildinfo.Version=${VERSION} -X github.com/mittwald/cli-kit/buildinfo.Commit=${COMMIT}" -o /nickpit ./cmd/nickpit
 

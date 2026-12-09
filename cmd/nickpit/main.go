@@ -48,7 +48,7 @@ import (
 
 // The build is stamped at link time into cli-kit's buildinfo:
 // -ldflags "-X github.com/mittwald/cli-kit/buildinfo.Version=... -X ...Commit=..."
-// (the Makefile, goreleaser and the Dockerfile all do). An unstamped commit
+// (the Makefile, the release's GoReleaser run and the Dockerfile all do). An unstamped commit
 // falls back to the build info Go embeds, so a plain `go install` from a normal
 // clone still names its revision — but only from a normal clone: Go's VCS
 // detection wants ".git" to be a directory, and a linked git worktree has it

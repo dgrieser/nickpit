@@ -202,9 +202,11 @@ To install somewhere other than `/usr/local/bin`, override `PREFIX`:
 make install PREFIX=$HOME/.local
 ```
 
+Each [release](https://github.com/dgrieser/nickpit/releases) also ships prebuilt archives (`nickpit-<version>-<os>-<arch>.tar.gz`, `.zip` for Windows) with shell completions, `.deb` and `.rpm` packages, and `checksums.txt`.
+
 ### Docker
 
-Images are published to `ghcr.io/dgrieser/nickpit` (`amd64`). The image is
+Images are published to `ghcr.io/dgrieser/nickpit` (`amd64`): `:vX.Y.Z` for each release, and `:<short commit>` for every commit on `main`. There is no moving `:latest` tag: pin a release (the examples use `v0.1.12`). The image is
 **rootless** and **distroless** — it runs as a non-root user by default and
 supports an arbitrary runtime UID, so you can map it to your host user to
 operate on mounted repositories and config.
@@ -215,13 +217,13 @@ docker run --rm \
   --user "$(id -u):$(id -g)" \
   -e OPENROUTER_API_KEY -e NICKPIT_GITHUB_TOKEN -e NICKPIT_GITLAB_TOKEN \
   -v "$PWD:/work" -w /work \
-  ghcr.io/dgrieser/nickpit:latest git branch
+  ghcr.io/dgrieser/nickpit:v0.1.12 git branch
 
 # Review a remote PR/MR (no mount needed); pass the SCM token via env.
 docker run --rm \
   --user "$(id -u):$(id -g)" \
   -e OPENROUTER_API_KEY -e NICKPIT_GITHUB_TOKEN \
-  ghcr.io/dgrieser/nickpit:latest github pr --repo owner/repo --id 123
+  ghcr.io/dgrieser/nickpit:v0.1.12 github pr --repo owner/repo --id 123
 ```
 
 Notes:
@@ -898,7 +900,7 @@ Every run names the build it came from: a `NickPit <version>` line under `--show
 
 The review itself carries the version too, stamped once when the review completes: a `NickPit: <version>` footer line above runtime and tokens in rendered and raw Markdown output, `nickpit_version` in JSON, and a field in the hidden gzipped review envelope published to GitLab/GitHub. It travels with the saved session, so `nickpit session` and a chat reassembled from MR/PR markers report the build that produced the review — not the one reading it.
 
-A released build reports its tag (`v0.0.14`) — the tag already pins the commit. Any other build appends the short commit (`dev+995c910`, or `dev+995c910-dirty` when the tree had uncommitted changes), taken from `-ldflags "-X github.com/mittwald/cli-kit/buildinfo.Commit=..."` when set and otherwise from the revision Go embeds. `make build` stamps it explicitly, because the embedded fallback is missing exactly where it is most wanted: Go's VCS detection expects `.git` to be a directory, so a build from a linked git worktree would report a bare `dev`. Container images pass the tag and SHA as `VERSION`/`COMMIT` build args, because the build context excludes `.git`. Override either with `make build VERSION=v0.1.0 COMMIT=abc1234`.
+A released build reports its tag (`v0.0.14`) — the tag already pins the commit. Any other build appends the short commit (`dev+995c910`, or `dev+995c910-dirty` when the tree had uncommitted changes), taken from `-ldflags "-X github.com/mittwald/cli-kit/buildinfo.Commit=..."` when set and otherwise from the revision Go embeds. `make build` stamps it explicitly, because the embedded fallback is missing exactly where it is most wanted: Go's VCS detection expects `.git` to be a directory, so a build from a linked git worktree would report a bare `dev`. Container images pass the tag (or, for untagged commits, the short commit, which the Dockerfile turns into `dev`) and SHA as `VERSION`/`COMMIT` build args, because the build context excludes `.git`. Override either with `make build VERSION=v0.1.0 COMMIT=abc1234`.
 
 ### Patch Summary
 
