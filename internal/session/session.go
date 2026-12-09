@@ -262,7 +262,7 @@ func (s *Store) Load(id string) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(path) //nolint:gosec // G304: Store.Path validates the id and keeps the file in the session directory
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("session: %q not found", id)
@@ -323,7 +323,7 @@ func (s *Store) loadHeader(id string) (*header, error) {
 	if err != nil {
 		return nil, err
 	}
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(path) //nolint:gosec // G304: Store.Path validates the id and keeps the file in the session directory
 	if err != nil {
 		return nil, err
 	}
@@ -365,7 +365,7 @@ func (s *Store) Save(sess *Session) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(s.dir, 0o755); err != nil {
+	if err := os.MkdirAll(s.dir, 0o700); err != nil {
 		return fmt.Errorf("session: creating directory: %w", err)
 	}
 	data, err := json.MarshalIndent(sess, "", "  ")

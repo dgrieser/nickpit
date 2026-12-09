@@ -163,7 +163,7 @@ func ResultFromCapability(capability config.ModelCapabilities, disableJSONRespon
 }
 
 func readCacheFile(path string) (capabilityCacheFile, error) {
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(path) //nolint:gosec // G304: the cache file in nickpit's own cache directory
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return capabilityCacheFile{}, os.ErrNotExist
@@ -181,7 +181,7 @@ func readCacheFile(path string) (capabilityCacheFile, error) {
 }
 
 func writeCacheFile(path string, file capabilityCacheFile) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return fmt.Errorf("modelcheck cache: creating directory: %w", err)
 	}
 	data, err := json.MarshalIndent(file, "", "  ")

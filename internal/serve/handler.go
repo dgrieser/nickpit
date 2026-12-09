@@ -829,7 +829,7 @@ func (h *Handler) chatAttempt(ctx context.Context, group *Group, projectPath str
 		// Reconcile lazily once ownership is confirmed, even when current policy
 		// denies this comment. Otherwise a restart with changed response config
 		// can leave the root's visible instructions stale indefinitely.
-		go h.syncResponseThread(group, projectPath, decision.IID, decision.DiscussionID)
+		go h.syncResponseThread(group, projectPath, decision.IID, decision.DiscussionID) //nolint:gosec // G118: the reconcile must outlive the webhook request; it sets its own timeout
 		if decision.Requested && decision.NoteID == state.Root.ID {
 			return false, ours
 		}

@@ -28,7 +28,7 @@ type ExecRunner struct {
 }
 
 func (r ExecRunner) Run(ctx context.Context, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd := exec.CommandContext(ctx, "git", args...) //nolint:gosec // G204: the binary is the fixed "git"; arguments go to it as argv, never through a shell
 	if r.RepoRoot != "" {
 		cmd.Dir = r.RepoRoot
 	}
@@ -58,7 +58,7 @@ func (r ExecRunner) RunLimited(ctx context.Context, limit int, args ...string) (
 	// return path also reaps the process when the read fails.
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	cmd := exec.CommandContext(runCtx, "git", args...)
+	cmd := exec.CommandContext(runCtx, "git", args...) //nolint:gosec // G204: the binary is the fixed "git"; arguments go to it as argv, never through a shell
 	if r.RepoRoot != "" {
 		cmd.Dir = r.RepoRoot
 	}

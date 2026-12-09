@@ -645,7 +645,7 @@ func writeConfigBackup(target string, previous []byte) (string, error) {
 	}
 	sum := sha256.Sum256(previous)
 	backup := filepath.Join(dir, filepath.Base(target)+"."+hex.EncodeToString(sum[:6])+".bak")
-	if existing, err := os.ReadFile(backup); err == nil && bytes.Equal(existing, previous) {
+	if existing, err := os.ReadFile(backup); err == nil && bytes.Equal(existing, previous) { //nolint:gosec // G304: the backup path is built from the config path and a hash, inside the private backup directory
 		return backup, nil
 	}
 	if err := fsx.WriteFile(backup, previous, 0o600); err != nil {

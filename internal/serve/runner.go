@@ -185,7 +185,7 @@ func (r *ExecRunner) Run(ctx context.Context, spec ReviewSpec) (int, string, err
 	// warning-only child exit look like successful delivery to the daemon.
 	args = append(args, "--publish", "--require-publish")
 
-	cmd := exec.CommandContext(ctx, r.Executable, args...)
+	cmd := exec.CommandContext(ctx, r.Executable, args...) //nolint:gosec // G204: the executable is nickpit itself; arguments go to it as argv, never through a shell
 	cmd.Env = r.childEnv(spec.Token, spec.BaseURL)
 	return r.runLoggedChild(cmd, logFile, stream, logPath)
 }
@@ -242,7 +242,7 @@ func (r *ExecRunner) RunChat(ctx context.Context, spec ChatSpec) (int, string, e
 		args = append(args, "--run-update-job="+spec.UpdateJobID)
 	}
 
-	cmd := exec.CommandContext(ctx, r.Executable, args...)
+	cmd := exec.CommandContext(ctx, r.Executable, args...) //nolint:gosec // G204: the executable is nickpit itself; arguments go to it as argv, never through a shell
 	cmd.Env = r.childEnv(spec.Token, spec.BaseURL)
 	// Chat children are not shipped to the durable stream; the on-disk log is
 	// enough for a short reply. Discard the stream side of the tee.

@@ -143,7 +143,7 @@ func Open(repoRoot, fullPath string) (*os.File, error) {
 	if err := VerifyNoSymlinkEscape(repoRoot, fullPath); err != nil {
 		return nil, err
 	}
-	return os.Open(fullPath)
+	return os.Open(fullPath) //nolint:gosec // G304: VerifyNoSymlinkEscape keeps the path inside repoRoot
 }
 
 // ReadFile reads fullPath after verifying that following symlinks keeps it
@@ -152,7 +152,7 @@ func ReadFile(repoRoot, fullPath string) ([]byte, error) {
 	if err := VerifyNoSymlinkEscape(repoRoot, fullPath); err != nil {
 		return nil, err
 	}
-	return os.ReadFile(fullPath)
+	return os.ReadFile(fullPath) //nolint:gosec // G304: VerifyNoSymlinkEscape keeps the path inside repoRoot
 }
 
 func RelPath(repoRoot, fullPath string) (string, error) {
@@ -316,7 +316,7 @@ func walkIgnoreRules(fullDir, relDir string, matcher IgnoreMatcher) {
 }
 
 func parseIgnoreFile(filePath, baseDir string) ([]ignoreRule, error) {
-	file, err := os.Open(filePath)
+	file, err := os.Open(filePath) //nolint:gosec // G304: an ignore file the walk found inside the repository
 	if err != nil {
 		return nil, err
 	}

@@ -287,7 +287,7 @@ func readFile(path, baseDir string) ([]byte, error) {
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("project context %q is not a regular file", path)
 	}
-	file, err := os.Open(expanded)
+	file, err := os.Open(expanded) //nolint:gosec // G304: the configuration path the operator chose
 	if err != nil {
 		return nil, fmt.Errorf("project context %q: %w", path, err)
 	}

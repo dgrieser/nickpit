@@ -34,10 +34,10 @@ const (
 	DefaultNudgeCount               = 3
 	DefaultConfigPath               = ".nickpit.yaml"
 	DefaultReasoningEffort          = "high"
-	DefaultGitHubTokenRef           = "${NICKPIT_GITHUB_TOKEN}"
-	DefaultGitLabTokenRef           = "${NICKPIT_GITLAB_TOKEN}"
+	DefaultGitHubTokenRef           = "${NICKPIT_GITHUB_TOKEN}" //nolint:gosec // G101: a reference to an environment variable, not a credential
+	DefaultGitLabTokenRef           = "${NICKPIT_GITLAB_TOKEN}" //nolint:gosec // G101: a reference to an environment variable, not a credential
 	DefaultGitLabBaseURLRef         = "${NICKPIT_GITLAB_BASE_URL}"
-	DefaultForgejoTokenRef          = "${NICKPIT_FORGEJO_TOKEN}"
+	DefaultForgejoTokenRef          = "${NICKPIT_FORGEJO_TOKEN}" //nolint:gosec // G101: a reference to an environment variable, not a credential
 	DefaultForgejoBaseURLRef        = "${NICKPIT_FORGEJO_BASE_URL}"
 	// DefaultAssetBaseURL is where the published-review badge SVGs are served.
 	// The Pages workflow deploys the repo's assets/ directory here.
@@ -306,14 +306,14 @@ type defaultProvider struct {
 var defaultProviders = []defaultProvider{
 	{
 		name: DefaultFallbackProfileName,
-		provider: Provider{
+		provider: Provider{ //nolint:gosec // G101: a reference to an environment variable, not a credential
 			BaseURL: "https://openrouter.ai/api/v1",
 			APIKey:  "$OPENROUTER_API_KEY",
 		},
 	},
 	{
 		name: "mittwald",
-		provider: Provider{
+		provider: Provider{ //nolint:gosec // G101: a reference to an environment variable, not a credential
 			BaseURL: "https://llm.aihosting.mittwald.de/v1",
 			APIKey:  "$MITTWALD_LLM_API_KEY",
 			// What is known about the models of this provider: the capabilities,
@@ -425,28 +425,28 @@ var defaultProviders = []defaultProvider{
 	},
 	{
 		name: "mistral",
-		provider: Provider{
+		provider: Provider{ //nolint:gosec // G101: a reference to an environment variable, not a credential
 			BaseURL: "https://api.mistral.ai/v1",
 			APIKey:  "$MISTRAL_API_KEY",
 		},
 	},
 	{
 		name: "deepseek",
-		provider: Provider{
+		provider: Provider{ //nolint:gosec // G101: a reference to an environment variable, not a credential
 			BaseURL: "https://api.deepseek.com",
 			APIKey:  "$DEEPSEEK_API_KEY",
 		},
 	},
 	{
 		name: "alibaba-cloud",
-		provider: Provider{
+		provider: Provider{ //nolint:gosec // G101: a reference to an environment variable, not a credential
 			BaseURL: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
 			APIKey:  "$DASHSCOPE_API_KEY",
 		},
 	},
 	{
 		name: "nvidia",
-		provider: Provider{
+		provider: Provider{ //nolint:gosec // G101: a reference to an environment variable, not a credential
 			BaseURL: "https://integrate.api.nvidia.com/v1",
 			APIKey:  "$NVIDIA_API_KEY",
 		},
@@ -851,7 +851,7 @@ func resolveProfileName(cfg *Config, name string) string {
 }
 
 func loadFile(cfg *Config, path string) (bool, error) {
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(path) //nolint:gosec // G304: the configuration path the operator chose
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return false, nil

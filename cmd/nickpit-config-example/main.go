@@ -25,7 +25,7 @@ func main() {
 		}
 		return
 	}
-	if err := os.WriteFile(*outPath, data, 0o644); err != nil {
+	if err := os.WriteFile(*outPath, data, 0o644); err != nil { //nolint:gosec // G306: a generated, checked-in example; world-readable like any source file
 		fmt.Fprintf(os.Stderr, "writing config example to %s: %v\n", *outPath, err)
 		os.Exit(1)
 	}

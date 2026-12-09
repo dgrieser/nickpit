@@ -612,7 +612,7 @@ func SingleStepSpec(stepType string, findingsFrom []string) Spec {
 
 // Load reads and parses a spec file, rejecting unknown keys.
 func Load(path string) (Spec, error) {
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(path) //nolint:gosec // G304: the workflow file the user chose
 	if err != nil {
 		return Spec{}, fmt.Errorf("workflow: reading %s: %w", path, err)
 	}

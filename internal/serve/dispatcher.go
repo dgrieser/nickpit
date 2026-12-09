@@ -1054,7 +1054,7 @@ func jitterReactionRetry(delay, maximum time.Duration) time.Duration {
 	if spread <= 0 {
 		return delay
 	}
-	return delay + time.Duration(rand.Int64N(int64(spread)+1))
+	return delay + time.Duration(rand.Int64N(int64(spread)+1)) //nolint:gosec // G404: retry jitter needs no unpredictability
 }
 
 func (d *Dispatcher) runAckCleanup() {

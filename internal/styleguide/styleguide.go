@@ -128,7 +128,7 @@ func readFile(path, baseDir string) (string, error) {
 	if !info.Mode().IsRegular() {
 		return "", fmt.Errorf("styleguide %q is not a regular file", path)
 	}
-	file, err := os.Open(expanded)
+	file, err := os.Open(expanded) //nolint:gosec // G304: the configuration path the operator chose
 	if err != nil {
 		return "", fmt.Errorf("styleguide %q: %w", path, err)
 	}
