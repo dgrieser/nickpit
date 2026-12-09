@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dgrieser/nickpit/internal/config"
 	"github.com/dgrieser/nickpit/internal/llm"
 	"github.com/dgrieser/nickpit/internal/logging"
 	"github.com/dgrieser/nickpit/internal/model"
@@ -213,7 +214,7 @@ func (e *Engine) mineBudgetNotes(ctx context.Context, notes string, info logging
 	}
 	req, sec := e.buildAgentLoopRequest(agentSpec{name: "Mine Reasoning of " + info.AgentName, role: "extract", system: system, user: user, schemaKind: llm.SchemaKindText}, reviewReq)
 	defer sec.End()
-	call := reviewerFinalRequest(req, req.Messages)
+	call := e.reviewerFinalRequest(req, req.Messages)
 	resp, err := e.loggedReview(logging.WithProgressInfo(ctx, req.Progress), call, sec)
 	usage := reviewCallTokens(resp, err)
 	if err != nil {
@@ -225,9 +226,22 @@ func (e *Engine) mineBudgetNotes(ctx context.Context, notes string, info logging
 	return reasoningExtractOutput([]string{resp.RawResponse}), usage, nil
 }
 
-func reviewerFinalRequest(req agentLoopRequest, messages []llm.Message) *llm.ReviewRequest {
+// effortSettings adapts the settings the profile knows per reasoning effort for
+// llm.ReviewRequest.EffortSettings.
+func effortSettings(profile config.Profile) func(string) (llm.RequestSettings, bool) {
+	return func(effort string) (llm.RequestSettings, bool) {
+		settings, ok := profile.SettingsAtEffort(effort)
+		return llm.RequestSettings(settings), ok
+	}
+}
+
+// reviewerFinalRequest builds the single low-effort call that closes a round.
+// It lowers the effort of the request it is given, so the settings come from
+// what the profile knows for that effort.
+func (e *Engine) reviewerFinalRequest(req agentLoopRequest, messages []llm.Message) *llm.ReviewRequest {
 	return &llm.ReviewRequest{
-		Messages: messages, Schema: req.Schema, SchemaKind: req.SchemaKind, Constraints: req.Constraints,
+		EffortSettings: effortSettings(e.config),
+		Messages:       messages, Schema: req.Schema, SchemaKind: req.SchemaKind, Constraints: req.Constraints,
 		Model: req.Model, MaxTokens: req.MaxTokens, Temperature: req.Temperature, TopP: req.TopP,
 		TopK: req.TopK, MinP: req.MinP, PresencePenalty: req.PresencePenalty,
 		RepetitionPenalty: req.RepetitionPenalty, ExtraBody: req.ExtraBody,
@@ -243,7 +257,7 @@ func (e *Engine) finalizeReviewerRound(ctx context.Context, req agentLoopRequest
 		return result, err
 	}
 	defer release()
-	call := reviewerFinalRequest(req, messages)
+	call := e.reviewerFinalRequest(req, messages)
 	defer func() { result.messages = call.Messages }()
 	for attempt := 0; ; attempt++ {
 		resp, callErr := e.loggedReview(logging.WithProgressInfo(ctx, req.Progress), call, req.Section)

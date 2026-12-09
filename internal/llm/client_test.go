@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -2239,6 +2240,71 @@ func TestKnownReasoningEfforts(t *testing.T) {
 	got[0] = "changed"
 	if KnownReasoningEfforts()[0] != "max" {
 		t.Fatal("KnownReasoningEfforts should return a copy")
+	}
+}
+
+// An attempt that the ladder moves to another effort must carry the settings of
+// that effort, not those the request was built with: thinking off takes other
+// sampling and, for some models, a switch in the extra body.
+func TestClientReviewFallbackUsesSettingsOfTheEffort(t *testing.T) {
+	type sent struct {
+		effort      string
+		temperature any
+		kwargs      any
+	}
+	var requests []sent
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Fatalf("decode request: %v", err)
+		}
+		effort, _ := payload["reasoning_effort"].(string)
+		requests = append(requests, sent{effort: effort, temperature: payload["temperature"], kwargs: payload["chat_template_kwargs"]})
+		delta, finish := map[string]any{"reasoning_content": "thinking"}, "length"
+		if effort == "none" {
+			delta, finish = map[string]any{"content": "done"}, "stop"
+		}
+		writeSSEChunk(t, w, map[string]any{
+			"id": "chunk-1", "object": "chat.completion.chunk", "created": 1, "model": "model",
+			"choices": []map[string]any{{"index": 0, "delta": delta}},
+		})
+		writeSSEChunk(t, w, map[string]any{
+			"id": "chunk-2", "object": "chat.completion.chunk", "created": 1, "model": "model",
+			"choices": []map[string]any{{"index": 0, "delta": map[string]any{}, "finish_reason": finish}},
+		})
+		writeSSEDone(t, w)
+	}))
+	defer server.Close()
+
+	client := NewOpenAIClient(server.URL, "token", "model")
+	client.retrier.MaxRetries = 0
+	client.SetAllowedReasoningEfforts([]string{"none"})
+	thinkingOff := map[string]any{"chat_template_kwargs": map[string]any{"enable_thinking": false}}
+	resp, err := client.Review(context.Background(), &ReviewRequest{
+		SystemPrompt:    "system",
+		UserContent:     "user",
+		SchemaKind:      SchemaKindText,
+		ReasoningEffort: "high",
+		Temperature:     new(1.0),
+		EffortSettings: func(effort string) (RequestSettings, bool) {
+			if effort != "none" {
+				return RequestSettings{}, false
+			}
+			return RequestSettings{Temperature: new(0.7), ExtraBody: thinkingOff}, true
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.ReasoningEffort != "none" {
+		t.Fatalf("response effort = %q, want none", resp.ReasoningEffort)
+	}
+	want := []sent{
+		{effort: "high", temperature: 1.0},
+		{effort: "none", temperature: 0.7, kwargs: thinkingOff["chat_template_kwargs"]},
+	}
+	if !reflect.DeepEqual(requests, want) {
+		t.Fatalf("requests = %+v, want %+v", requests, want)
 	}
 }
 

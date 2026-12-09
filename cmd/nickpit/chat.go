@@ -249,7 +249,7 @@ func (a *app) runChat(ctx context.Context, opts chatOptions, args []string) erro
 	// changed). Reproduce it unless the user explicitly overrides --model for
 	// this chat.
 	if a.model == "" && sess.Model != "" {
-		profile.Model = sess.Model
+		profile = profile.WithModel(sess.Model)
 	}
 	// The result also records the LLM endpoint the review ran against (a
 	// one-off --base-url, or a profile endpoint that has since changed). API
@@ -1292,7 +1292,7 @@ func (a *app) runChatGitLabReply(ctx context.Context, profile config.Profile, op
 	// changed). Answer the thread with that model — mirroring the interactive
 	// resume path — unless --model was explicitly passed for this invocation.
 	if a.model == "" && result.Model != "" {
-		profile.Model = result.Model
+		profile = profile.WithModel(result.Model)
 	}
 
 	// Answer only when a user question is pending and (when a triggering note id

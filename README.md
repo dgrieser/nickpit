@@ -264,7 +264,50 @@ The profile to use follows the same order: `active_profile` from the config file
 
 Run `make generate` or `make build` to generate `.nickpit.yaml.example` from the built-in defaults.
 
-The built-in `default` profile targets OpenRouter at `https://openrouter.ai/api/v1`. You must specify a model explicitly, and unless you set `api_key` in config, NickPit expects the API key in `OPENROUTER_API_KEY`. When the active profile ends up with no API key at all, `NICKPIT_API_KEY` is used as a last-resort fallback.
+The built-in `default` profile runs on the built-in `openrouter` provider at `https://openrouter.ai/api/v1`. You must specify a model explicitly, and unless you set the provider's `api_key` in config, NickPit expects the API key in `OPENROUTER_API_KEY`. When the active profile ends up with no API key at all, `NICKPIT_API_KEY` is used as a last-resort fallback.
+
+### Providers and profiles
+
+A **provider** is an LLM endpoint: its `base_url`, its `api_key` and what is known about its `models`. A **profile** names a provider and holds everything else: the model, the effort, budgets, filters, SCM tokens.
+
+```yaml
+providers:
+  local:
+    base_url: http://localhost:10000/v1
+    api_key: ${NICKPIT_LOCAL_API_KEY}
+
+profiles:
+  custom:
+    provider: local
+    model: some-model
+```
+
+- `provider` is required in every profile. A profile without one cannot reach an LLM (`no provider specified`); a name that `providers` does not hold fails the run.
+- The built-in providers are `openrouter`, `mittwald`, `mistral`, `deepseek`, `alibaba-cloud` and `nvidia`; each built-in profile runs on the one of its name (`default` on `openrouter`).
+- A `providers` entry with the name of a built-in provider is laid over it: `api_key` and `base_url` replace the built-in values, and `models` are merged by model name, an entry of yours replacing the built-in entry of that model as a whole. `models: []` forgets the built-in entries, and a `base_url` on another endpoint drops them too, since they do not describe that endpoint.
+- `--provider` / `NICKPIT_PROVIDER` run a profile on another provider for one run. `--base-url` and `--api-key` (`NICKPIT_BASE_URL`; `NICKPIT_API_KEY` only as the last-resort key) override the endpoint or the key of the provider in use; a base URL on another endpoint drops what the provider knows about models.
+- A workflow reaches providers through the profile only: a spec names a `profile:`, and its steps choose between the profile's model and `model: "@small"`.
+
+#### Migrating a config file from before providers
+
+Profiles used to hold `base_url`, `api_key` and `supported_models` themselves, and the `small` block its own `base_url` and `api_key`. The first run that finds such a file rewrites it to the layout above and keeps the previous version as `<file name>.<hash>.bak` in `config-backups` under the cache directory (`$NICKPIT_CACHE_DIR`, else `<user cache dir>/nickpit`), readable by you only. The copy is not written beside the file: it may hold keys, and a repository that ignores `.nickpit.yaml` does not ignore a copy under another name. The notice of that run names the copy:
+
+- A built-in profile that kept its built-in endpoint, or names its endpoint through a `${VAR}`, moves its keys onto the built-in provider it runs on. The reference keeps working as before: empty means the built-in endpoint.
+- Every other profile gets a provider of its own name (with a number appended if that name is taken).
+- A `small` block with its own endpoint or key gets the provider `<profile>-small`.
+- `supported_models` becomes the provider's `models`. Comments, key order and `${VAR}` references are kept; blank lines and indentation are normalized.
+
+- A built-in profile that moved to another endpoint without a key of its own keeps the key reference of its built-in provider.
+
+Some files are read as migrated on every run instead, with a warning that names the file and the reason, and are left as they are:
+
+- a file that cannot be written (a read-only mount such as a ConfigMap);
+- a file that shares keys through YAML anchors or merge keys (`<<`);
+- a `small` block whose `base_url` or `api_key` is a `${VAR}` that is empty, or whose `base_url` is a `${VAR}` that equals the profile's endpoint: the old layout then fell back to the profile's value, which a provider cannot say;
+- a profile whose `base_url` is a `${VAR}` that equals the literal `base_url` of its `small` block: the small model is pinned there, the profile may move away;
+- a built-in profile that names its built-in endpoint through a `${VAR}` and gives its `small` block a key of its own.
+
+Move those to the providers layout by hand.
 
 ### Environment variables
 
@@ -295,7 +338,7 @@ Useful when the config file is baked into an image or CI runner and only a few k
 
 A `0` from the environment is honored where `0` is meaningful (`--max-tool-calls`, `--nudge-count`, `--max-findings`, `--max-sessions`, `--max-request-bytes`, `--max-rate-limit-delay-seconds`), so it is not mistaken for "unset". A non-numeric value fails the run with the variable name in the error.
 
-Model and provider settings have their own variables: `NICKPIT_MODEL`, `NICKPIT_BASE_URL`, `NICKPIT_API_KEY`, `NICKPIT_REASONING_EFFORT`, the sampling knobs and their `NICKPIT_SMALL_*` counterparts — including `NICKPIT_SMALL_BASE_URL` and `NICKPIT_SMALL_API_KEY` (see [The `small` model alias](#the-small-model-alias)) — plus `NICKPIT_WORKDIR`, `NICKPIT_GITHUB_TOKEN`, `NICKPIT_GITLAB_TOKEN`, `NICKPIT_GITLAB_BASE_URL`, `NICKPIT_FORGEJO_TOKEN`, `NICKPIT_FORGEJO_BASE_URL`, and `NICKPIT_CACHE_DIR`.
+Model and provider settings have their own variables: `NICKPIT_PROVIDER`, `NICKPIT_MODEL`, `NICKPIT_BASE_URL`, `NICKPIT_API_KEY`, `NICKPIT_REASONING_EFFORT`, the sampling knobs and their `NICKPIT_SMALL_*` counterparts — including `NICKPIT_SMALL_PROVIDER`, `NICKPIT_SMALL_BASE_URL` and `NICKPIT_SMALL_API_KEY` (see [The `small` model alias](#the-small-model-alias)) — plus `NICKPIT_WORKDIR`, `NICKPIT_GITHUB_TOKEN`, `NICKPIT_GITLAB_TOKEN`, `NICKPIT_GITLAB_BASE_URL`, `NICKPIT_FORGEJO_TOKEN`, `NICKPIT_FORGEJO_BASE_URL`, and `NICKPIT_CACHE_DIR`.
 
 `--concurrency` stays CLI-only on purpose: the execution shape of a run should be visible in the command that started it, not inherited from the environment.
 
@@ -328,35 +371,90 @@ profiles:
       reasoning_effort: low
 ```
 
-`model: "@small"` in workflow step config selects the nested `small` config. Any unset small field falls back to the primary profile value. Small model settings can also be set with `NICKPIT_SMALL_*` environment variables or `--small-*` flags such as `--small-model`, `--small-reasoning-effort`, `--small-top-k`, `--small-min-p`, `--small-presence-penalty`, `--small-repetition-penalty`, and `--small-max-output-tokens`. The primary model has the same environment variables without the `SMALL_` part: `NICKPIT_MODEL`, `NICKPIT_REASONING_EFFORT`, `NICKPIT_MAX_TOKENS`, `NICKPIT_TEMPERATURE`, `NICKPIT_TOP_P`, `NICKPIT_TOP_K`, `NICKPIT_MIN_P`, `NICKPIT_PRESENCE_PENALTY`, `NICKPIT_REPETITION_PENALTY`, and `NICKPIT_EXTRA_BODY`.
+`model: "@small"` in workflow step config selects the nested `small` config. Any unset small field falls back to the primary profile value. The built-in workflows do not ask for it: all their steps run on the profile's model. The one thing that runs on the small model without a spec saying so is the reasoning summary of the exploring agents (`summarize_reasoning:` of `collect-context` and `verify`), which defaults to `"@small"`. Small model settings can also be set with `NICKPIT_SMALL_*` environment variables or `--small-*` flags such as `--small-model`, `--small-reasoning-effort`, `--small-top-k`, `--small-min-p`, `--small-presence-penalty`, `--small-repetition-penalty`, and `--small-max-output-tokens`. The primary model has the same environment variables without the `SMALL_` part: `NICKPIT_MODEL`, `NICKPIT_REASONING_EFFORT`, `NICKPIT_MAX_TOKENS`, `NICKPIT_TEMPERATURE`, `NICKPIT_TOP_P`, `NICKPIT_TOP_K`, `NICKPIT_MIN_P`, `NICKPIT_PRESENCE_PENALTY`, `NICKPIT_REPETITION_PENALTY`, and `NICKPIT_EXTRA_BODY`.
 
 #### A small model on its own endpoint
 
-The `small` block may also carry `base_url` and `api_key` — put the big model on a local runtime and the cheap steps on a hosted provider:
+The `small` block may name its own `provider` — put the big model on a local runtime and the cheap steps on a hosted provider:
 
 ```yaml
-profiles:
-  custom:
-    model: Qwen3.8-27B-NVFP4
+providers:
+  local:
     base_url: http://localhost:10000/v1
     api_key: ${NICKPIT_CUSTOM_API_KEY}
+
+profiles:
+  custom:
+    provider: local
+    model: Qwen3.8-27B-NVFP4
     small:
+      provider: mittwald
       model: Qwen3.6-35B-A3B-FP8
-      base_url: https://llm.aihosting.mittwald.de/v1
-      api_key: ${MITTWALD_LLM_API_KEY}
       reasoning_effort: none
 ```
 
-Every `@small` step then runs against the second endpoint with its own client, its own rate-limit backoff and its own model check (capabilities are cached per endpoint, so both are probed separately). They can also be set with `NICKPIT_SMALL_BASE_URL` / `NICKPIT_SMALL_API_KEY` or `--small-base-url` / `--small-api-key`, which override a configured value like every other `NICKPIT_SMALL_*` variable.
+Every `@small` step then runs against the second provider with that provider's key, its own client, its own rate-limit backoff and its own model check (capabilities are cached per endpoint, so both are probed separately). What the small provider knows about the small model applies as well: its capabilities and its [known settings](#known-settings-per-model-and-effort). A `small` block without a `provider`, or with the profile's own, runs on the profile's provider.
 
-The one exception to "any unset small field falls back to the primary value": when `small.base_url` differs from the profile's `base_url`, `small.api_key` is **required**. Inheriting the primary key would send it to another provider, so NickPit fails the run with a config error instead. A `small.base_url` equal to the primary one (a trailing slash makes no difference) keeps inheriting the primary key, and `small.api_key` alone — same host, different credential — is allowed too.
+`--base-url` / `NICKPIT_BASE_URL` move the profile's provider only. The one exception is a small provider on that same endpoint (the same server under another key): it moves along, and what it knows about models does not follow to another host.
+
+`--small-provider` / `NICKPIT_SMALL_PROVIDER` choose the small provider for one run. `--small-base-url` / `NICKPIT_SMALL_BASE_URL` and `--small-api-key` / `NICKPIT_SMALL_API_KEY` override its endpoint or its key. A small base URL on another host than the small model's provider **requires** a small API key: sending the provider's key there would hand it to someone else, so NickPit fails the run instead. A small base URL equal to the provider's (a trailing slash makes no difference) keeps the provider's key, and a small API key alone — same host, different credential — is allowed too.
 
 Three things to know when the two endpoints are different providers:
 
 - The `json_schema` response format is a single run-wide request setting. A small model that cannot do API-enforced `json_schema` degrades the primary model to the prompt-embedded schema as well.
-- The profile's `supported_models` describes the primary serving stack and is matched by model name only, so it is ignored for a differing small endpoint — that model is probed instead. Declare a second profile if you want pre-declared capabilities for it.
+- A provider's `models` describe that provider's serving stack and are matched by model name only, so the primary provider's list never answers for the small provider. A small model its own provider does not list is probed instead.
 - `--concurrency` remains one shared cap across both endpoints; only the rate-limit backoff is per endpoint.
 - Only `model: "@small"` selects the second endpoint. A nested `mine_reasoning:` / `compile_findings:` / `nudge:` / `categorize:` override that names a concrete model inherits its step's endpoint like every other unset value, so inside an `@small` step that model is sent to the small provider — give it its own step if only the primary provider serves it.
+
+#### Known settings per model and effort
+
+The right sampling, and sometimes an `extra_body` switch, depend on the model and on the reasoning effort it runs at. A provider can hold what is known about its models, so that choosing a provider, a model and an effort is enough:
+
+```yaml
+providers:
+  custom:
+    base_url: https://llm.example/v1
+    api_key: ${NICKPIT_CUSTOM_API_KEY}
+    models:
+      - model: big-model
+        compatible: true
+        response: true
+        tools: true
+        reasoning:
+          traces: true
+          efforts: [xhigh, medium, low, none]
+        default_effort: xhigh
+        settings:
+          - efforts: [none]
+            temperature: 0.7
+            top_p: 0.8
+            presence_penalty: 1.5
+            extra_body:
+              chat_template_kwargs:
+                enable_thinking: false
+          - temperature: 1.0
+            top_p: 0.95
+
+profiles:
+  custom:
+    provider: custom
+    model: big-model
+    small:
+      model: big-model
+      reasoning_effort: none
+```
+
+Each `settings` entry holds the request settings for the efforts it lists; an entry without `efforts` is for every other effort. An entry takes `max_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `repetition_penalty` and `extra_body`. `default_effort` is the effort the model runs at when none is chosen.
+
+Here the primary model runs at `xhigh` with the second entry, and `@small` runs the same model with thinking off and the first entry. `--reasoning-effort none` gives the primary model the first entry as well.
+
+- The settings follow the provider, the model and the effort wherever they are chosen: in the profile, in the `small` block, by `--provider` / `--model` / `--reasoning-effort` and their `--small-*` counterparts, in a `NICKPIT_*` variable, by a workflow step's `model:` / `reasoning_effort:`, or by a resumed chat session.
+- They are defaults. A setting given explicitly always wins: in the profile, in the `small` block, in a `NICKPIT_*` variable, by a flag or by a workflow step. Leave the request settings out of the profile itself when they should follow the model.
+- Settings known for one model or effort never reach another one. An unset `small` field falls back to what the profile sets explicitly, and otherwise to what is known for the small model at its effort.
+- An entry also declares the capabilities of its model, which replaces the model check. A model without an entry is probed and has no known settings; an effort no entry covers has none either.
+- Like the capabilities, the known settings belong to the provider's endpoint: a base URL on another endpoint (`--base-url`, or a `base_url` laid over a built-in provider) drops the list.
+
+The built-in `mittwald` provider is set up this way.
 
 The primary `max_tokens` output cap (max completion tokens the model may generate) can also be set with `--max-output-tokens`. This is the output side; the separate `--max-context-tokens` is the input budget used to trim the prompt before sending. Both default to unset for `max_tokens` (provider default) and `240000` for the context budget.
 
@@ -877,7 +975,7 @@ nickpit git branch --step verdict --findings finalized.json --output json
 nickpit git branch --step summarize --findings finalized.json --output json
 ```
 
-See [`workflow.yaml.example`](workflow.yaml.example) for the full format. A spec lists `steps` (optionally grouped under `parallel:` to run concurrently); a parallel child can be a `lane:` — a list of steps that run sequentially within the group, e.g. one reviewer's `review:` → `verify:` → `dedupe:` chain. A `pipeline:` group is the explicit, streamed post-review tail (`merge` → `finalize` → `verdict`, optionally `summarize`): its steps overlap with no barrier between them — each merge cluster flows straight into finalize/summarize while other clusters are still merging, and verdict gates on all finalizes. Listing those steps flat instead runs them strictly sequentially, each over the whole finding set. Each step may carry a `config:` block overriding any model parameter or budget for that step only (model, temperature, top_p, top_k, min_p, presence_penalty, repetition_penalty, reasoning_effort, scope, max_tool_calls, max_output_retries, nudge_count, max_findings, disable_patch_summary, disable_suggestions, verify_drop_policy, confidence_threshold, …) — anything unset inherits the active profile/flags. `scope` makes a step's fan-out explicit — the work unit each agent operates on: `all` (whole finding set), `cluster` (per merge cluster, `merge`/`finalize`/`summarize`), `finding` (per finding, `verify`), or `reviewer` (per reviewer group, `dedupe`); cluster-scoped finalize/summarize is valid only inside a `pipeline:`. Use `model: "@small"` to select the configured nested `small` profile for a step — including its endpoint, when the profile's `small` block carries its own `base_url`/`api_key` (see [A small model on its own endpoint](#a-small-model-on-its-own-endpoint)); a step's own `config:` block cannot set an endpoint. `review:<vector>` configs can also override internal agents with `mine_reasoning:`, `compile_findings:`, and `nudge:` subconfigs; `verify` / `verify:<vector>` configs take a `categorize:` subconfig for the classifier that runs before evidence verification (the default workflow runs it on `model: "@small"`). Its `time_budget.weight` splits the verify step's budget between the two phases: the classifier gets that share and the verifier takes the rest, so a classifier stalling on an unresponsive endpoint cannot consume the whole step and leave findings unverified. The weight must be between 1 and 99 — 100 leaves the verifier nothing, and 0 means "optional, unallocated", which hands the classifier the whole step deadline and recreates the starvation. Only a weight splits the step: a `categorize.time_budget` carrying only `max_seconds`/`speedup_threshold` bounds the classifier and leaves the verifier the undivided step budget, and with no `categorize.time_budget` at all both phases share that budget as one unit. The default workflow gives the classifier `5`, capped at 30 seconds. `dedupe` / `dedupe:<vector>` / `merge` configs take a `context:` subconfig that trims what their prompt carries — those two stages judge findings against each other and receive the review context to ground that call. Its keys (`styleguides`, `diff`, `commits`, `comments`, `toolchain`) all default to `true`; set one to `false` to buy back its tokens. `styleguides` drops the styleguide rules from the system prompt, `diff` the patch itself, `commits` the commit summaries, `comments` the MR/PR discussion, and `toolchain` both `toolchain_versions` and the instruction to consult it. `toolchain: false` only trims the prompt — the detected toolchain still selects the styleguide version, so a Go 1.25 change keeps the Go 1.25 guide rather than falling back to the generic one. The changed-file list and the context agent's supplemental files are always sent. The default workflow sets all five to `true` explicitly. A `verify` step privately classifies each finding before evidence verification. The classifier sees only the submitted finding and toolchain versions; it does not see routing outcomes, diff scope, tools, or verifier categories. Go maps the descriptive categories through `verify_drop_policy`, then deterministically requires an exact old- or new-side diff overlap. It relocates an anchor only when its submitted content has one unambiguous in-diff match; otherwise a live reviewer gets one response-validation retry whose allowed ranges are complete `code_location` JSON objects. Injected findings have no originating reviewer call to retry; their deterministic relocation requires retrieval and a repository root, and unresolved anchors are dropped with an aggregate warning. An unresolved out-of-diff finding is always dropped, even under policy `none`; `--disable-diff-scope` is the only switch for that. Classification failures fail open so they cannot silently discard a real finding. LLM concurrency is run-level only (`--concurrency`, default `10`, `0` = unlimited): one shared cap across every agent loop in the run — it is intentionally not in the spec. Per-vector steps are addressed as `review:security`, `verify:security`, `dedupe:security`, …; `nudge:<vector>` / `reasoning-extract:<vector>` let you drive extra rounds manually. Any global step can take `findings_from:` to inject previously-emitted findings JSON (the same format `--output json` produces; one file = one merge group); inside a `pipeline:` only the `merge` step may carry it. Steps that only consume injected findings (e.g. `merge`, `finalize`, `verdict`, `summarize`) run without a git/PR source. `finalize` now only finalizes finding wording/priority/confidence; include `verdict` after it when a workflow needs final top-level `overall_correctness`, `overall_explanation`, and `overall_confidence_score`. `confidence_threshold` is applied only by the `verdict` step; inside a `pipeline:` group, `finalize` skips its model call for findings already below the verdict step's threshold, since their finalized confidence follows from the review and verification scores alone.
+See [`workflow.yaml.example`](workflow.yaml.example) for the full format. A spec lists `steps` (optionally grouped under `parallel:` to run concurrently); a parallel child can be a `lane:` — a list of steps that run sequentially within the group, e.g. one reviewer's `review:` → `verify:` → `dedupe:` chain. A `pipeline:` group is the explicit, streamed post-review tail (`merge` → `finalize` → `verdict`, optionally `summarize`): its steps overlap with no barrier between them — each merge cluster flows straight into finalize/summarize while other clusters are still merging, and verdict gates on all finalizes. Listing those steps flat instead runs them strictly sequentially, each over the whole finding set. Each step may carry a `config:` block overriding any model parameter or budget for that step only (model, temperature, top_p, top_k, min_p, presence_penalty, repetition_penalty, reasoning_effort, scope, max_tool_calls, max_output_retries, nudge_count, max_findings, disable_patch_summary, disable_suggestions, verify_drop_policy, confidence_threshold, …) — anything unset inherits the active profile/flags. `scope` makes a step's fan-out explicit — the work unit each agent operates on: `all` (whole finding set), `cluster` (per merge cluster, `merge`/`finalize`/`summarize`), `finding` (per finding, `verify`), or `reviewer` (per reviewer group, `dedupe`); cluster-scoped finalize/summarize is valid only inside a `pipeline:`. Use `model: "@small"` to select the configured nested `small` profile for a step — including its endpoint, when the profile's `small` block names its own `provider` (see [A small model on its own endpoint](#a-small-model-on-its-own-endpoint)); a step's own `config:` block cannot name a provider or set an endpoint. `review:<vector>` configs can also override internal agents with `mine_reasoning:`, `compile_findings:`, and `nudge:` subconfigs; `verify` / `verify:<vector>` configs take a `categorize:` subconfig for the classifier that runs before evidence verification. The built-in workflows name no model: every step runs on the profile's model, and a step moves to another one only where your spec says so (`model: "@small"` or a model name). Its `time_budget.weight` splits the verify step's budget between the two phases: the classifier gets that share and the verifier takes the rest, so a classifier stalling on an unresponsive endpoint cannot consume the whole step and leave findings unverified. The weight must be between 1 and 99 — 100 leaves the verifier nothing, and 0 means "optional, unallocated", which hands the classifier the whole step deadline and recreates the starvation. Only a weight splits the step: a `categorize.time_budget` carrying only `max_seconds`/`speedup_threshold` bounds the classifier and leaves the verifier the undivided step budget, and with no `categorize.time_budget` at all both phases share that budget as one unit. The default workflow gives the classifier `5`, capped at 30 seconds. `dedupe` / `dedupe:<vector>` / `merge` configs take a `context:` subconfig that trims what their prompt carries — those two stages judge findings against each other and receive the review context to ground that call. Its keys (`styleguides`, `diff`, `commits`, `comments`, `toolchain`) all default to `true`; set one to `false` to buy back its tokens. `styleguides` drops the styleguide rules from the system prompt, `diff` the patch itself, `commits` the commit summaries, `comments` the MR/PR discussion, and `toolchain` both `toolchain_versions` and the instruction to consult it. `toolchain: false` only trims the prompt — the detected toolchain still selects the styleguide version, so a Go 1.25 change keeps the Go 1.25 guide rather than falling back to the generic one. The changed-file list and the context agent's supplemental files are always sent. The default workflow sets all five to `true` explicitly. A `verify` step privately classifies each finding before evidence verification. The classifier sees only the submitted finding and toolchain versions; it does not see routing outcomes, diff scope, tools, or verifier categories. Go maps the descriptive categories through `verify_drop_policy`, then deterministically requires an exact old- or new-side diff overlap. It relocates an anchor only when its submitted content has one unambiguous in-diff match; otherwise a live reviewer gets one response-validation retry whose allowed ranges are complete `code_location` JSON objects. Injected findings have no originating reviewer call to retry; their deterministic relocation requires retrieval and a repository root, and unresolved anchors are dropped with an aggregate warning. An unresolved out-of-diff finding is always dropped, even under policy `none`; `--disable-diff-scope` is the only switch for that. Classification failures fail open so they cannot silently discard a real finding. LLM concurrency is run-level only (`--concurrency`, default `10`, `0` = unlimited): one shared cap across every agent loop in the run — it is intentionally not in the spec. Per-vector steps are addressed as `review:security`, `verify:security`, `dedupe:security`, …; `nudge:<vector>` / `reasoning-extract:<vector>` let you drive extra rounds manually. Any global step can take `findings_from:` to inject previously-emitted findings JSON (the same format `--output json` produces; one file = one merge group); inside a `pipeline:` only the `merge` step may carry it. Steps that only consume injected findings (e.g. `merge`, `finalize`, `verdict`, `summarize`) run without a git/PR source. `finalize` now only finalizes finding wording/priority/confidence; include `verdict` after it when a workflow needs final top-level `overall_correctness`, `overall_explanation`, and `overall_confidence_score`. `confidence_threshold` is applied only by the `verdict` step; inside a `pipeline:` group, `finalize` skips its model call for findings already below the verdict step's threshold, since their finalized confidence follows from the review and verification scores alone.
 
 ### Time budgets
 

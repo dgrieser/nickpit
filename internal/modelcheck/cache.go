@@ -53,8 +53,8 @@ func NormalizeModel(model string) string {
 }
 
 // FindProfileCapabilityFor looks up a pre-declared capability for an explicit
-// model in the profile's supported_models list, rather than the profile's
-// primary model. Used to resolve configured small-profile aliases.
+// model in the models list of the profile's provider, rather than the
+// profile's primary model. Used to resolve configured small-profile aliases.
 func FindProfileCapabilityFor(profile config.Profile, model string) (config.ModelCapabilities, bool) {
 	model = NormalizeModel(model)
 	for _, capability := range profile.SupportedModels {

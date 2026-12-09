@@ -10,7 +10,9 @@ import (
 	"github.com/dgrieser/nickpit/internal/model"
 )
 
-func TestUpdateSummaryUsesDefaultPassesAndSmallModel(t *testing.T) {
+// The built-in update workflow names no model, so its summary passes run on the
+// profile's model, also for a profile that has a small one.
+func TestUpdateSummaryUsesDefaultPassesAndProfileModel(t *testing.T) {
 	f := updateTestFinding()
 	f.ID = "00000000-0000-4000-8000-000000000001"
 	resolved := f
@@ -28,8 +30,8 @@ func TestUpdateSummaryUsesDefaultPassesAndSmallModel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(client.reqs) != 2 || client.reqs[0].Model != "small" || client.reqs[1].Model != "small" {
-		t.Fatal("default small-model passes not used")
+	if len(client.reqs) != 2 || client.reqs[0].Model != "primary" || client.reqs[1].Model != "primary" {
+		t.Fatal("default passes did not run on the profile's model")
 	}
 	if out.Findings[0].Summarization == nil || out.Findings[0].Summarization.Body != "Short finding." || out.OverallExplanation != "Short verdict." {
 		t.Fatalf("summary missing: %+v", out)

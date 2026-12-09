@@ -793,21 +793,42 @@ func (c *Checker) retryJSONProbe(ctx context.Context, sec *logging.ReasoningSect
 
 func (c *Checker) baseRequest(effort string, messages []llm.Message, tools []llm.ToolDefinition, mode probeRetryMode) *llm.ReviewRequest {
 	maxReasoning := time.Duration(c.profile.MaxReasoningSeconds) * time.Second
+	// A probe runs with the settings the profile knows for the effort it probes,
+	// also where it falls back to another one, as a review does. Otherwise the
+	// check would pass or fail requests that no review sends.
+	settingsAt := func(effort string) (llm.RequestSettings, bool) {
+		settings, ok := c.profile.SettingsAtEffort(effort)
+		if !ok {
+			settings = config.ModelSettings{
+				MaxTokens:         c.profile.MaxTokens,
+				Temperature:       c.profile.Temperature,
+				TopP:              c.profile.TopP,
+				TopK:              c.profile.TopK,
+				MinP:              c.profile.MinP,
+				PresencePenalty:   c.profile.PresencePenalty,
+				RepetitionPenalty: c.profile.RepetitionPenalty,
+				ExtraBody:         c.profile.ExtraBody,
+			}
+		}
+		return llm.RequestSettings(settings), true
+	}
+	settings, _ := settingsAt(effort)
 	return &llm.ReviewRequest{
 		Messages:                       append([]llm.Message(nil), messages...),
 		Tools:                          tools,
 		SchemaKind:                     llm.SchemaKindText,
 		Model:                          c.model,
-		MaxTokens:                      c.profile.MaxTokens,
-		Temperature:                    c.profile.Temperature,
-		TopP:                           c.profile.TopP,
-		TopK:                           c.profile.TopK,
-		MinP:                           c.profile.MinP,
-		PresencePenalty:                c.profile.PresencePenalty,
-		RepetitionPenalty:              c.profile.RepetitionPenalty,
-		ExtraBody:                      c.profile.ExtraBody,
+		MaxTokens:                      settings.MaxTokens,
+		Temperature:                    settings.Temperature,
+		TopP:                           settings.TopP,
+		TopK:                           settings.TopK,
+		MinP:                           settings.MinP,
+		PresencePenalty:                settings.PresencePenalty,
+		RepetitionPenalty:              settings.RepetitionPenalty,
+		ExtraBody:                      settings.ExtraBody,
 		ParallelToolCalls:              true,
 		ReasoningEffort:                effort,
+		EffortSettings:                 settingsAt,
 		MaxReasoning:                   maxReasoning,
 		DisableReasoningEffortFallback: mode == probeRetrySameEffort,
 		// The same predicate reviewProbeWithMode retries on, so the model layer

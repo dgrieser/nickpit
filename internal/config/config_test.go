@@ -1,10 +1,12 @@
 package config
 
 import (
+	"encoding/json"
 	"errors"
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -15,7 +17,16 @@ import (
 
 func TestMain(m *testing.M) {
 	configtest.ClearAmbientEnv()
-	os.Exit(m.Run())
+	// A test that loads a config file from before providers migrates it, which
+	// keeps the previous version in the cache directory: not the user's.
+	cache, err := os.MkdirTemp("", "nickpit-test-cache-")
+	if err != nil {
+		panic(err)
+	}
+	_ = os.Setenv("NICKPIT_CACHE_DIR", cache)
+	code := m.Run()
+	_ = os.RemoveAll(cache)
+	os.Exit(code)
 }
 
 // sgSources joins the Source of each styleguide spec for concise assertions.
@@ -78,6 +89,357 @@ func TestDefaultConfigUsesProviderDefaults(t *testing.T) {
 	mistral := cfg.Profiles["mistral"]
 	if mistral.APIKey != "$MISTRAL_API_KEY" {
 		t.Fatalf("mistral api key ref = %q", mistral.APIKey)
+	}
+}
+
+// requestSettings is the part of a profile that the known settings decide.
+type requestSettings struct {
+	Model             string
+	ReasoningEffort   string
+	MaxTokens         *int
+	Temperature       *float64
+	TopP              *float64
+	TopK              *int
+	MinP              *float64
+	PresencePenalty   *float64
+	RepetitionPenalty *float64
+	ExtraBody         map[string]any
+}
+
+func requestSettingsOf(profile Profile) requestSettings {
+	return requestSettings{
+		Model:             profile.Model,
+		ReasoningEffort:   profile.ReasoningEffort,
+		MaxTokens:         profile.MaxTokens,
+		Temperature:       profile.Temperature,
+		TopP:              profile.TopP,
+		TopK:              profile.TopK,
+		MinP:              profile.MinP,
+		PresencePenalty:   profile.PresencePenalty,
+		RepetitionPenalty: profile.RepetitionPenalty,
+		ExtraBody:         profile.ExtraBody,
+	}
+}
+
+func assertRequestSettings(t *testing.T, label string, got Profile, want requestSettings) {
+	t.Helper()
+	if !reflect.DeepEqual(requestSettingsOf(got), want) {
+		t.Errorf("%s settings:\n got %s\nwant %s", label, describeRequestSettings(requestSettingsOf(got)), describeRequestSettings(want))
+	}
+}
+
+func describeRequestSettings(settings requestSettings) string {
+	data, err := json.Marshal(settings)
+	if err != nil {
+		return err.Error()
+	}
+	return string(data)
+}
+
+var thinkingOff = map[string]any{"chat_template_kwargs": map[string]any{"enable_thinking": false}}
+
+// On mittwald, choosing a model and an effort is enough: the request settings
+// known for that combination follow, for the primary and for the small model.
+func TestMittwaldProfileUsesKnownSettings(t *testing.T) {
+	deepSeek := func(effort string) requestSettings {
+		return requestSettings{
+			Model: "DeepSeek-V4.1-Flash-1017", ReasoningEffort: effort,
+			Temperature: new(1.0), TopP: new(1.0),
+		}
+	}
+	qwen38Thinking := func(effort string) requestSettings {
+		return requestSettings{
+			Model: "Qwen3.8-27B-NVFP4", ReasoningEffort: effort,
+			Temperature: new(1.0), TopP: new(0.95), TopK: new(20), MinP: new(0.0),
+			PresencePenalty: new(0.0), RepetitionPenalty: new(1.0),
+		}
+	}
+	qwen38ThinkingOff := requestSettings{
+		Model: "Qwen3.8-27B-NVFP4", ReasoningEffort: "none",
+		Temperature: new(0.7), TopP: new(0.8), TopK: new(20), MinP: new(0.0),
+		PresencePenalty: new(1.5), RepetitionPenalty: new(1.0),
+		ExtraBody: thinkingOff,
+	}
+	qwen36 := requestSettings{
+		Model: "Qwen3.6-35B-A3B-FP8", ReasoningEffort: "none",
+		Temperature: new(0.7), TopP: new(1.0), TopK: new(40), MinP: new(0.0),
+		PresencePenalty: new(2.0), RepetitionPenalty: new(1.0),
+		ExtraBody: thinkingOff,
+	}
+
+	tests := []struct {
+		name      string
+		overrides Overrides
+		primary   requestSettings
+		small     requestSettings
+	}{
+		{name: "defaults", primary: deepSeek("high"), small: qwen38ThinkingOff},
+		{
+			name:      "model runs at its default effort",
+			overrides: Overrides{Model: "Qwen3.8-27B-NVFP4"},
+			primary:   qwen38Thinking("xhigh"),
+			small:     qwen38ThinkingOff,
+		},
+		{
+			name:      "model and effort",
+			overrides: Overrides{Model: "Qwen3.8-27B-NVFP4", ReasoningEffort: "medium"},
+			primary:   qwen38Thinking("medium"),
+			small:     qwen38ThinkingOff,
+		},
+		{
+			name:      "effort that turns thinking off",
+			overrides: Overrides{Model: "Qwen3.8-27B-NVFP4", ReasoningEffort: "none"},
+			primary:   qwen38ThinkingOff,
+			small:     qwen38ThinkingOff,
+		},
+		{
+			name:      "effort alone",
+			overrides: Overrides{ReasoningEffort: "low"},
+			primary:   deepSeek("low"),
+			small:     qwen38ThinkingOff,
+		},
+		{
+			name:      "small effort",
+			overrides: Overrides{Small: SmallModelConfig{ReasoningEffort: "low"}},
+			primary:   deepSeek("high"),
+			small:     qwen38Thinking("low"),
+		},
+		{
+			// The small block's effort stays; the settings are the ones of the
+			// model that was chosen, not those of Qwen3.8 with thinking off.
+			name:      "small model",
+			overrides: Overrides{Small: SmallModelConfig{Model: "DeepSeek-V4.1-Flash-1017"}},
+			primary:   deepSeek("high"),
+			small:     deepSeek("none"),
+		},
+		{
+			name:      "primary and small model without thinking",
+			overrides: Overrides{Model: "Qwen3.6-35B-A3B-FP8", Small: SmallModelConfig{Model: "Qwen3.6-35B-A3B-FP8"}},
+			primary:   qwen36,
+			small:     qwen36,
+		},
+		{
+			name:      "effort without known settings for the model",
+			overrides: Overrides{Model: "Qwen3.6-35B-A3B-FP8", ReasoningEffort: "high"},
+			primary:   requestSettings{Model: "Qwen3.6-35B-A3B-FP8", ReasoningEffort: "high"},
+			small:     qwen38ThinkingOff,
+		},
+		{
+			name:      "explicit setting outranks the known one",
+			overrides: Overrides{Temperature: new(0.2), Small: SmallModelConfig{TopK: new(5)}},
+			primary: requestSettings{
+				Model: "DeepSeek-V4.1-Flash-1017", ReasoningEffort: "high",
+				Temperature: new(0.2), TopP: new(1.0),
+			},
+			// The small block falls back to the profile's explicit temperature.
+			small: requestSettings{
+				Model: "Qwen3.8-27B-NVFP4", ReasoningEffort: "none",
+				Temperature: new(0.2), TopP: new(0.8), TopK: new(5), MinP: new(0.0),
+				PresencePenalty: new(1.5), RepetitionPenalty: new(1.0),
+				ExtraBody: thinkingOff,
+			},
+		},
+		{
+			name:      "unknown model",
+			overrides: Overrides{Model: "gpt-oss-120b"},
+			primary:   requestSettings{Model: "gpt-oss-120b", ReasoningEffort: DefaultReasoningEffort},
+			small:     qwen38ThinkingOff,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.overrides.Profile = "mittwald"
+			_, profile, err := Load("", tt.overrides)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertRequestSettings(t, "primary", profile, tt.primary)
+			assertRequestSettings(t, "small", EffectiveSmallProfile(profile), tt.small)
+		})
+	}
+}
+
+const knownSettingsConfig = `
+profiles:
+  local:
+    base_url: http://localhost:10000/v1
+    api_key: key
+    model: plain
+    supported_models:
+      - model: big
+        compatible: true
+        default_effort: xhigh
+        settings:
+          - efforts: [none]
+            temperature: 0.7
+            extra_body:
+              chat_template_kwargs:
+                enable_thinking: false
+          - temperature: 0.9
+            top_k: 20
+      - model: tiny
+        compatible: true
+        settings:
+          - efforts: [low, none]
+            max_tokens: 4096
+            temperature: 0.3
+            top_k: 3
+`
+
+func loadKnownSettingsProfile(t *testing.T, overrides Overrides) Profile {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(knownSettingsConfig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	overrides.Profile = "local"
+	_, profile, err := Load(path, overrides)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return profile
+}
+
+// The settings known for one model and effort must not reach another model or
+// effort through the small block's fallback to the primary values, while what
+// the profile sets explicitly is inherited as before.
+func TestEffectiveSmallProfileUsesSettingsKnownForItsModelAndEffort(t *testing.T) {
+	tests := []struct {
+		name  string
+		small SmallModelConfig
+		want  requestSettings
+	}{
+		{
+			name: "same model and effort",
+			want: requestSettings{Model: "big", ReasoningEffort: "xhigh", Temperature: new(0.9), TopK: new(20), TopP: new(0.5)},
+		},
+		{
+			name:  "same model at another effort",
+			small: SmallModelConfig{ReasoningEffort: "none"},
+			want: requestSettings{
+				Model: "big", ReasoningEffort: "none", Temperature: new(0.7), TopP: new(0.5),
+				ExtraBody: thinkingOff,
+			},
+		},
+		{
+			name:  "other model at a known effort",
+			small: SmallModelConfig{Model: "tiny", ReasoningEffort: "low"},
+			want:  requestSettings{Model: "tiny", ReasoningEffort: "low", MaxTokens: new(4096), Temperature: new(0.3), TopK: new(3), TopP: new(0.5)},
+		},
+		{
+			name:  "other model at an unknown effort",
+			small: SmallModelConfig{Model: "tiny"},
+			want:  requestSettings{Model: "tiny", ReasoningEffort: DefaultReasoningEffort, TopP: new(0.5)},
+		},
+		{
+			name:  "small block outranks the known settings",
+			small: SmallModelConfig{Model: "tiny", ReasoningEffort: "none", Temperature: new(0.1)},
+			want:  requestSettings{Model: "tiny", ReasoningEffort: "none", MaxTokens: new(4096), Temperature: new(0.1), TopK: new(3), TopP: new(0.5)},
+		},
+		{
+			name:  "unknown model",
+			small: SmallModelConfig{Model: "other"},
+			want:  requestSettings{Model: "other", ReasoningEffort: DefaultReasoningEffort, TopP: new(0.5)},
+		},
+		{
+			name:  "other endpoint",
+			small: SmallModelConfig{BaseURL: "https://llm.example/v1", APIKey: "small-key"},
+			want:  requestSettings{Model: "big", ReasoningEffort: DefaultReasoningEffort, TopP: new(0.5)},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			profile := loadKnownSettingsProfile(t, Overrides{Model: "big", TopP: new(0.5), Small: tt.small})
+			assertRequestSettings(t, "small", EffectiveSmallProfile(profile), tt.want)
+		})
+	}
+}
+
+// A model or an effort chosen after loading, as a resumed chat session and a
+// workflow step do, takes the settings known for it. What was set explicitly
+// stays, even a value that equals the known one.
+func TestProfileFollowsModelAndEffortChosenLater(t *testing.T) {
+	profile := loadKnownSettingsProfile(t, Overrides{})
+	assertRequestSettings(t, "unknown model", profile, requestSettings{Model: "plain", ReasoningEffort: DefaultReasoningEffort})
+
+	big := profile.WithModel("big")
+	assertRequestSettings(t, "default effort of the model", big, requestSettings{Model: "big", ReasoningEffort: "xhigh", Temperature: new(0.9), TopK: new(20)})
+	assertRequestSettings(t, "effort", big.WithReasoningEffort("none"), requestSettings{
+		Model: "big", ReasoningEffort: "none", Temperature: new(0.7), ExtraBody: thinkingOff,
+	})
+	assertRequestSettings(t, "effort and model", big.WithReasoningEffort("none").WithModel("tiny"), requestSettings{
+		Model: "tiny", ReasoningEffort: "none", MaxTokens: new(4096), Temperature: new(0.3), TopK: new(3),
+	})
+	assertRequestSettings(t, "back to the unknown model", big.WithModel("plain"), requestSettingsOf(profile))
+	assertRequestSettings(t, "original left alone", big, requestSettings{Model: "big", ReasoningEffort: "xhigh", Temperature: new(0.9), TopK: new(20)})
+
+	// An empty effort is a choice too: no model's default fills it again.
+	noEffort := profile.WithReasoningEffort("").WithModel("big")
+	assertRequestSettings(t, "no effort", noEffort, requestSettings{Model: "big", Temperature: new(0.9), TopK: new(20)})
+
+	// Same values as known for "big", but set explicitly.
+	explicit := big.WithSettings(ModelSettings{Temperature: new(0.9)}).WithReasoningEffort("xhigh")
+	assertRequestSettings(t, "explicit settings stay", explicit.WithModel("tiny"), requestSettings{Model: "tiny", ReasoningEffort: "xhigh", Temperature: new(0.9)})
+
+	// A field written directly holds a value set on purpose as well.
+	written := big
+	written.Temperature = new(0.4)
+	assertRequestSettings(t, "written setting stays", written.WithReasoningEffort("none"), requestSettings{
+		Model: "big", ReasoningEffort: "none", Temperature: new(0.4), ExtraBody: thinkingOff,
+	})
+
+	// The small block is explicit, so it outlasts a later change of the model.
+	big.Small = SmallModelConfig{Temperature: new(0.9), ReasoningEffort: "none"}
+	assertRequestSettings(t, "small block stays", EffectiveSmallProfile(big).WithModel("tiny"), requestSettings{
+		Model: "tiny", ReasoningEffort: "none", MaxTokens: new(4096), Temperature: new(0.9), TopK: new(3),
+	})
+}
+
+// A call that leaves the profile's effort at run time gets the settings known
+// for the effort it moves to, with the profile's explicit settings on top.
+func TestProfileSettingsAtEffort(t *testing.T) {
+	profile := loadKnownSettingsProfile(t, Overrides{Model: "big", TopP: new(0.5)})
+
+	if settings, ok := profile.SettingsAtEffort("xhigh"); ok {
+		t.Fatalf("settings at the profile's own effort = %+v, want none", settings)
+	}
+	settings, ok := profile.SettingsAtEffort("none")
+	want := ModelSettings{Temperature: new(0.7), TopP: new(0.5), ExtraBody: thinkingOff}
+	if !ok || !reflect.DeepEqual(settings, want) {
+		t.Fatalf("settings at none = %+v (ok %t), want %+v", settings, ok, want)
+	}
+	settings, ok = profile.SettingsAtEffort("low")
+	want = ModelSettings{Temperature: new(0.9), TopP: new(0.5), TopK: new(20)}
+	if !ok || !reflect.DeepEqual(settings, want) {
+		t.Fatalf("settings at low = %+v (ok %t), want %+v", settings, ok, want)
+	}
+	assertRequestSettings(t, "profile left alone", profile, requestSettings{
+		Model: "big", ReasoningEffort: "xhigh", Temperature: new(0.9), TopP: new(0.5), TopK: new(20),
+	})
+}
+
+// What a built-in profile knows about a model must agree with itself: every
+// effort it names is one the model supports.
+func TestDefaultProfilesKnowOnlySupportedEfforts(t *testing.T) {
+	for name, profile := range DefaultConfig().Profiles {
+		for _, capability := range profile.SupportedModels {
+			supported := capability.Reasoning.Efforts
+			if effort := capability.DefaultEffort; effort != "" && !slices.Contains(supported, effort) {
+				t.Errorf("%s: model %q runs at effort %q by default, not among %v", name, capability.Model, effort, supported)
+			}
+			for _, known := range capability.Settings {
+				for _, effort := range known.Efforts {
+					if !slices.Contains(supported, effort) {
+						t.Errorf("%s: model %q has settings for effort %q, not among %v", name, capability.Model, effort, supported)
+					}
+				}
+			}
+		}
+		small := EffectiveSmallProfile(profile)
+		if capability, ok := knownModel(profile.SupportedModels, small.Model); ok && small.ReasoningEffort != "" &&
+			!slices.Contains(capability.Reasoning.Efforts, small.ReasoningEffort) {
+			t.Errorf("%s: small model %q runs at effort %q, not among %v", name, small.Model, small.ReasoningEffort, capability.Reasoning.Efforts)
+		}
 	}
 }
 
@@ -1126,7 +1488,7 @@ profiles:
   mittwald:
     base_url: https://llm.aihosting.mittwald.de/v1/
 `,
-			wantCount: 2,
+			wantCount: len(DefaultConfig().Profiles["mittwald"].SupportedModels),
 		},
 	}
 
@@ -2202,19 +2564,24 @@ func TestLoadCanonicalizesGitLabBaseURL(t *testing.T) {
 	}
 }
 
-func TestLoadConfigUsesConfiguredSmallEndpoint(t *testing.T) {
+func TestLoadConfigUsesConfiguredSmallProvider(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.yaml")
 	err := os.WriteFile(path, []byte(`
-profiles:
-  default:
-    model: primary-model
+providers:
+  local:
     base_url: http://localhost:10000/v1
     api_key: primary-key
+  hosted:
+    base_url: https://llm.example/v1
+    api_key: small-key
+profiles:
+  default:
+    provider: local
+    model: primary-model
     small:
+      provider: hosted
       model: small-model
-      base_url: https://llm.example/v1
-      api_key: small-key
 `), 0o644)
 	if err != nil {
 		t.Fatal(err)
@@ -2224,15 +2591,16 @@ profiles:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if profile.Small.BaseURL != "https://llm.example/v1" {
-		t.Fatalf("small base url = %q", profile.Small.BaseURL)
-	}
-	if profile.Small.APIKey != "small-key" {
-		t.Fatalf("small api key = %q", profile.Small.APIKey)
-	}
 	// The primary endpoint must stay untouched: only @small moves.
 	if profile.BaseURL != "http://localhost:10000/v1" || profile.APIKey != "primary-key" {
 		t.Fatalf("primary endpoint = %q/%q", profile.BaseURL, profile.APIKey)
+	}
+	small := EffectiveSmallProfile(profile)
+	if small.Provider != "hosted" || small.BaseURL != "https://llm.example/v1" || small.APIKey != "small-key" {
+		t.Fatalf("small endpoint = %q %q/%q", small.Provider, small.BaseURL, small.APIKey)
+	}
+	if small.Model != "small-model" {
+		t.Fatalf("small model = %q", small.Model)
 	}
 }
 
@@ -2302,84 +2670,94 @@ func TestLoadConfigExpandsSmallAPIKeyEnvReferenceFromCLI(t *testing.T) {
 	}
 }
 
-func TestLoadConfigRejectsSmallEndpointWithoutOwnKey(t *testing.T) {
+// A small base URL given for one run, on another host than the small model's
+// provider, must bring its own key: the provider's key is not sent there.
+func TestLoadConfigRejectsSmallBaseURLWithoutOwnKey(t *testing.T) {
+	const config = `
+providers:
+  local:
+    base_url: http://localhost:10000/v1
+    api_key: primary-key
+  hosted:
+    base_url: https://llm.example/v1
+    api_key: hosted-key
+profiles:
+  default:
+    provider: local
+    model: primary-model
+    small:
+      model: small-model
+  split:
+    provider: local
+    model: primary-model
+    small:
+      provider: hosted
+      model: small-model
+`
 	tests := []struct {
 		name    string
-		yaml    string
+		profile string
+		small   SmallModelConfig
+		wantKey string
 		wantErr bool
 	}{
 		{
-			name: "different endpoint without small key",
-			yaml: `
-profiles:
-  default:
-    model: primary-model
-    base_url: http://localhost:10000/v1
-    api_key: primary-key
-    small:
-      base_url: https://llm.example/v1
-`,
+			name:    "another host without a small key",
+			profile: "default",
+			small:   SmallModelConfig{BaseURL: "https://other.example/v1"},
 			wantErr: true,
 		},
 		{
-			name: "different endpoint with empty small key",
-			yaml: `
-profiles:
-  default:
-    model: primary-model
-    base_url: http://localhost:10000/v1
-    api_key: primary-key
-    small:
-      base_url: https://llm.example/v1
-      api_key: ""
-`,
+			name:    "another host with a small key",
+			profile: "default",
+			small:   SmallModelConfig{BaseURL: "https://other.example/v1", APIKey: "other-key"},
+			wantKey: "other-key",
+		},
+		{
+			name:    "the provider's own endpoint inherits the key",
+			profile: "default",
+			small:   SmallModelConfig{BaseURL: "http://localhost:10000/v1/"},
+			wantKey: "primary-key",
+		},
+		{
+			name:    "no small base url at all",
+			profile: "default",
+			wantKey: "primary-key",
+		},
+		{
+			name:    "the small provider's own endpoint keeps its key",
+			profile: "split",
+			small:   SmallModelConfig{BaseURL: "https://llm.example/v1"},
+			wantKey: "hosted-key",
+		},
+		{
+			name:    "the primary endpoint is another host for a small provider",
+			profile: "split",
+			small:   SmallModelConfig{BaseURL: "http://localhost:10000/v1"},
 			wantErr: true,
-		},
-		{
-			name: "same endpoint inherits the primary key",
-			yaml: `
-profiles:
-  default:
-    model: primary-model
-    base_url: http://localhost:10000/v1
-    api_key: primary-key
-    small:
-      model: small-model
-      base_url: http://localhost:10000/v1/
-`,
-		},
-		{
-			name: "no small endpoint at all",
-			yaml: `
-profiles:
-  default:
-    model: primary-model
-    base_url: http://localhost:10000/v1
-    api_key: primary-key
-    small:
-      model: small-model
-`,
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			dir := t.TempDir()
-			path := filepath.Join(dir, "config.yaml")
-			if err := os.WriteFile(path, []byte(tc.yaml), 0o644); err != nil {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(path, []byte(config), 0o644); err != nil {
 				t.Fatal(err)
 			}
-			_, _, err := Load(path, Overrides{})
+			_, profile, err := Load(path, Overrides{Profile: tc.profile, Small: tc.small})
 			if tc.wantErr {
 				if err == nil {
-					t.Fatal("expected an error for a foreign small endpoint without its own key")
+					t.Fatal("expected an error for a small base URL on another host without its own key")
 				}
-				if !strings.Contains(err.Error(), "small.api_key") {
-					t.Fatalf("error = %v, want it to name small.api_key", err)
+				if !strings.Contains(err.Error(), "--small-api-key") {
+					t.Fatalf("error = %v, want it to name --small-api-key", err)
 				}
 				return
 			}
 			if err != nil {
 				t.Fatal(err)
+			}
+			if got := EffectiveSmallProfile(profile).APIKey; got != tc.wantKey {
+				t.Fatalf("small api key = %q, want %q", got, tc.wantKey)
 			}
 		})
 	}

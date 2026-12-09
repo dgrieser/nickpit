@@ -36,12 +36,10 @@ func TestUpdateWorkflowRunsFixedStages(t *testing.T) {
 		if client.requests[i].SchemaKind != kind {
 			t.Fatalf("stage %d schema=%s want=%s", i, client.requests[i].SchemaKind, kind)
 		}
-		wantModel := "primary"
-		if i >= 2 {
-			wantModel = "small"
-		}
-		if client.requests[i].Model != wantModel {
-			t.Fatalf("stage %d model=%s want=%s", i, client.requests[i].Model, wantModel)
+		// The built-in workflow names no model: every stage runs on the
+		// profile's, also with a small model configured.
+		if client.requests[i].Model != "primary" {
+			t.Fatalf("stage %d model=%s want=primary", i, client.requests[i].Model)
 		}
 	}
 	if result.Outcome.Changed[0].Summarization.Body != "Short corrected evidence." {

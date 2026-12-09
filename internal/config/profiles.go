@@ -2,7 +2,9 @@ package config
 
 import (
 	"fmt"
+	"os"
 	"slices"
+	"strings"
 
 	"github.com/dgrieser/nickpit/internal/model"
 )
@@ -19,22 +21,13 @@ func ResolveProfile(cfg *Config, name string) (Profile, error) {
 }
 
 func mergeProfiles(base, override Profile) Profile {
+	if override.Provider != "" {
+		base.Provider = override.Provider
+	}
 	if override.Model != "" {
 		base.Model = override.Model
 	}
 	base.Small = mergeSmallModelConfig(base.Small, override.Small)
-	if override.BaseURL != "" {
-		overrideProfileBaseURL(&base, override.BaseURL)
-	}
-	if override.APIKeyConfigured {
-		base.APIKeyConfigured = true
-		base.APIKey = override.APIKey
-	} else if override.APIKey != "" {
-		base.APIKey = override.APIKey
-	}
-	if override.SupportedModels != nil {
-		base.SupportedModels = cloneSupportedModels(override.SupportedModels)
-	}
 	if override.MaxTokens != nil {
 		base.MaxTokens = override.MaxTokens
 	}
@@ -200,10 +193,135 @@ func mergeProfiles(base, override Profile) Profile {
 	return base
 }
 
+// mergeProviders lays a provider of the config file over the built-in one of
+// the same name. A base_url on another endpoint replaces the provider: what the
+// built-in one knows about models does not describe that endpoint. Models are
+// merged by model name, an entry of the file replacing the built-in entry as a
+// whole; an empty list (`models: []`) forgets every built-in entry.
+func mergeProviders(base, override Provider) Provider {
+	base.Models = cloneSupportedModels(base.Models)
+	if override.BaseURL != "" {
+		if !model.SameEndpoint(base.BaseURL, override.BaseURL) {
+			base.Models = nil
+		}
+		base.BaseURL = override.BaseURL
+	}
+	if override.APIKeyConfigured {
+		base.APIKeyConfigured = true
+		base.APIKey = override.APIKey
+	} else if override.APIKey != "" {
+		base.APIKey = override.APIKey
+	}
+	if override.Models == nil {
+		return base
+	}
+	if len(override.Models) == 0 {
+		base.Models = []ModelCapabilities{}
+		return base
+	}
+	for _, known := range cloneSupportedModels(override.Models) {
+		replaced := false
+		for i := range base.Models {
+			if sameModelName(base.Models[i].Model, known.Model) {
+				base.Models[i] = known
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			base.Models = append(base.Models, known)
+		}
+	}
+	return base
+}
+
+func cloneProvider(provider Provider) Provider {
+	provider.Models = cloneSupportedModels(provider.Models)
+	return provider
+}
+
+// selectProviders applies the provider names an environment or a flag gives:
+// NICKPIT_PROVIDER and --provider for the profile, NICKPIT_SMALL_PROVIDER and
+// --small-provider for its small model. Flags outrank the environment.
+func selectProviders(profile Profile, overrides Overrides) Profile {
+	if value := strings.TrimSpace(os.Getenv("NICKPIT_PROVIDER")); value != "" {
+		profile.Provider = value
+	}
+	if value := strings.TrimSpace(os.Getenv("NICKPIT_SMALL_PROVIDER")); value != "" {
+		profile.Small.Provider = value
+	}
+	if value := strings.TrimSpace(overrides.Provider); value != "" {
+		profile.Provider = value
+	}
+	if value := strings.TrimSpace(overrides.Small.Provider); value != "" {
+		profile.Small.Provider = value
+	}
+	return profile
+}
+
+// bindProviders gives the profile what its provider holds: the endpoint, the
+// key and the known models. A small model that names another provider gets
+// that provider bound the same way; one that names none, or the profile's own,
+// inherits the profile's.
+//
+// It returns ErrNoProvider for a profile that names no provider, and an error
+// for a name that Config.Providers does not hold.
+func bindProviders(providers map[string]Provider, profile Profile) (Profile, error) {
+	profile.Provider = strings.TrimSpace(profile.Provider)
+	profile.Small.Provider = strings.TrimSpace(profile.Small.Provider)
+	profile.Small.own = boundProvider{}
+	if profile.Provider == "" {
+		return profile, ErrNoProvider
+	}
+	provider, ok := providers[profile.Provider]
+	if !ok {
+		return profile, fmt.Errorf("provider %q not found", profile.Provider)
+	}
+	profile.BaseURL = provider.BaseURL
+	profile.APIKey = provider.APIKey
+	profile.APIKeyConfigured = provider.APIKeyConfigured
+	profile.SupportedModels = cloneSupportedModels(provider.Models)
+
+	if small := profile.Small.Provider; small != "" && small != profile.Provider {
+		provider, ok := providers[small]
+		if !ok {
+			return profile, fmt.Errorf("small.provider %q not found", small)
+		}
+		profile.Small.own = boundProvider{
+			bound:   true,
+			BaseURL: provider.BaseURL,
+			APIKey:  provider.APIKey,
+			Models:  cloneSupportedModels(provider.Models),
+		}
+	}
+	return profile, nil
+}
+
+// bindAllProfiles binds every profile of the config to its provider. A profile
+// that cannot be bound stays as it is: only the profile a run uses has to be
+// valid, and Load reports that one.
+func bindAllProfiles(cfg *Config) {
+	for name, profile := range cfg.Profiles {
+		if bound, err := bindProviders(cfg.Providers, profile); err == nil {
+			cfg.Profiles[name] = bound
+		}
+	}
+}
+
 // overrideProfileBaseURL keeps pre-declared model capabilities tied to the
 // endpoint they describe. A different endpoint must be probed or provide its
 // own declarations instead of inheriting capabilities by model name alone.
+//
+// A small model whose own provider sits on the profile's endpoint (the same
+// server under another key) moves with it: a base URL given for one run says
+// where that server is reached, for both models.
 func overrideProfileBaseURL(profile *Profile, baseURL string) {
+	if own := &profile.Small.own; own.bound && model.SameEndpoint(own.BaseURL, profile.BaseURL) {
+		if !model.SameEndpoint(own.BaseURL, baseURL) {
+			own.Models = nil
+		}
+		own.BaseURL = baseURL
+	}
 	if !model.SameEndpoint(profile.BaseURL, baseURL) {
 		profile.SupportedModels = nil
 	}

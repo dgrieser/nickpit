@@ -1,6 +1,8 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -27,6 +29,27 @@ func TestExampleYAMLContainsDefaultProfiles(t *testing.T) {
 		t.Fatalf("profiles = %d, want %d", len(cfg.Profiles), len(defaultProfiles))
 	}
 
+	if len(cfg.Providers) != len(defaultProviders) {
+		t.Fatalf("providers = %d, want %d", len(cfg.Providers), len(defaultProviders))
+	}
+	for _, entry := range defaultProviders {
+		provider, ok := cfg.Providers[entry.name]
+		if !ok {
+			t.Fatalf("missing provider %q", entry.name)
+		}
+		if provider.BaseURL != entry.provider.BaseURL {
+			t.Fatalf("%s base url = %q", entry.name, provider.BaseURL)
+		}
+		// An env reference, never a resolved secret.
+		if provider.APIKey != canonicalEnvRef(entry.provider.APIKey) {
+			t.Fatalf("%s api key = %q", entry.name, provider.APIKey)
+		}
+		if len(provider.Models) != len(entry.provider.Models) {
+			t.Fatalf("%s models = %d, want %d", entry.name, len(provider.Models), len(entry.provider.Models))
+		}
+	}
+
+	builtIn := DefaultConfig()
 	for _, entry := range defaultProfiles {
 		profile, ok := cfg.Profiles[entry.name]
 		if !ok {
@@ -35,11 +58,11 @@ func TestExampleYAMLContainsDefaultProfiles(t *testing.T) {
 		if profile.Model != entry.profile.Model {
 			t.Fatalf("%s model = %q", entry.name, profile.Model)
 		}
-		if profile.BaseURL != entry.profile.BaseURL {
-			t.Fatalf("%s base url = %q", entry.name, profile.BaseURL)
+		if profile.Provider != entry.profile.Provider || profile.Provider == "" {
+			t.Fatalf("%s provider = %q, want %q", entry.name, profile.Provider, entry.profile.Provider)
 		}
-		if profile.APIKey != canonicalEnvRef(entry.profile.APIKey) {
-			t.Fatalf("%s api key = %q", entry.name, profile.APIKey)
+		if _, ok := cfg.Providers[profile.Provider]; !ok {
+			t.Fatalf("%s names provider %q, which the example does not hold", entry.name, profile.Provider)
 		}
 		if profile.MaxContextTokens != DefaultMaxContextToken {
 			t.Fatalf("%s max context tokens = %d", entry.name, profile.MaxContextTokens)
@@ -71,13 +94,55 @@ func TestExampleYAMLContainsDefaultProfiles(t *testing.T) {
 		if profile.DiffFormat != model.DiffFormatGit {
 			t.Fatalf("%s diff format = %q", entry.name, profile.DiffFormat)
 		}
+		// A profile whose model has its own default effort shows none: copied
+		// into a config file, a profile-level effort would outrank it.
 		wantEffort := entry.profile.ReasoningEffort
-		if wantEffort == "" {
+		known, _ := knownModel(builtIn.Profiles[entry.name].SupportedModels, entry.profile.Model)
+		if wantEffort == "" && known.DefaultEffort == "" {
 			wantEffort = DefaultReasoningEffort
 		}
 		if profile.ReasoningEffort != wantEffort {
 			t.Fatalf("%s reasoning effort = %q, want %q", entry.name, profile.ReasoningEffort, wantEffort)
 		}
+	}
+}
+
+// The example is meant to be copied into a config file. Loaded from there, a
+// built-in profile must resolve to the same request settings as the built-in
+// itself, for every model and effort it knows: a rendered default must not turn
+// into an explicit value that outranks the known one.
+func TestExampleYAMLKeepsKnownSettings(t *testing.T) {
+	data, err := ExampleYAML()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	checked := 0
+	for _, entry := range defaultProfiles {
+		for _, capability := range DefaultConfig().Profiles[entry.name].SupportedModels {
+			checked++
+			// "" stands for the default effort of the model.
+			for _, effort := range append([]string{""}, capability.Reasoning.Efforts...) {
+				overrides := Overrides{Profile: entry.name, Model: capability.Model, ReasoningEffort: effort}
+				_, builtIn, err := Load("", overrides)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, copied, err := Load(path, overrides)
+				if err != nil {
+					t.Fatal(err)
+				}
+				label := entry.name + " " + capability.Model + " " + effort
+				assertRequestSettings(t, label, copied, requestSettingsOf(builtIn))
+				assertRequestSettings(t, label+" small", EffectiveSmallProfile(copied), requestSettingsOf(EffectiveSmallProfile(builtIn)))
+			}
+		}
+	}
+	if checked == 0 {
+		t.Fatal("no built-in profile knows a model; the round trip checked nothing")
 	}
 }
 
@@ -100,6 +165,9 @@ func yamlTagNames(t *testing.T, typ reflect.Type) []string {
 	t.Helper()
 	names := make([]string, 0, typ.NumField())
 	for field := range typ.Fields() {
+		if !field.IsExported() {
+			continue
+		}
 		name, _, _ := strings.Cut(field.Tag.Get("yaml"), ",")
 		if name == "" {
 			t.Fatalf("%s.%s has no yaml tag", typ.Name(), field.Name)
@@ -145,6 +213,38 @@ func TestSupportedModelsNodeCoversAllCapabilityKeys(t *testing.T) {
 	}
 }
 
+// TestKnownSettingsNodeCoversAllSettingsKeys does the same for the known
+// settings of a supported_models entry. Only known settings are rendered, so
+// every one is set here.
+func TestKnownSettingsNodeCoversAllSettingsKeys(t *testing.T) {
+	seq := knownSettingsNode([]KnownSettings{
+		{
+			Efforts:           []string{"low"},
+			MaxTokens:         new(1),
+			Temperature:       new(1.0),
+			TopP:              new(1.0),
+			TopK:              new(1),
+			MinP:              new(1.0),
+			PresencePenalty:   new(1.0),
+			RepetitionPenalty: new(1.0),
+			ExtraBody:         map[string]any{"key": "value"},
+		},
+		{},
+	})
+	if seq.Kind != yaml.SequenceNode || len(seq.Content) != 2 {
+		t.Fatalf("known settings node = %+v, want two-entry sequence", seq)
+	}
+	keys := mappingKeys(t, seq.Content[0])
+	for _, name := range append(yamlTagNames(t, reflect.TypeFor[ModelSettings]()), "efforts") {
+		if !keys[name] {
+			t.Errorf("example settings entry omits yaml key %q", name)
+		}
+	}
+	if len(seq.Content[1].Content) != 0 {
+		t.Error("example settings entry renders settings that are not known")
+	}
+}
+
 // TestSmallModelNodeCoversAllSmallKeys guards the nested small block the same way:
 // a new SmallModelConfig field that smallModelNode forgets would silently vanish
 // from the generated example.
@@ -157,16 +257,33 @@ func TestSmallModelNodeCoversAllSmallKeys(t *testing.T) {
 	}
 }
 
-// The generated example must show an env reference for the small key, never a
-// resolved secret.
-func TestExampleSmallAPIKeyStaysAnEnvReference(t *testing.T) {
-	t.Setenv("SMALL_ENDPOINT_KEY", "resolved-small-key")
-	profile := exampleProfile(Profile{
-		Model:   "primary-model",
-		BaseURL: "http://localhost:10000/v1",
-		Small:   SmallModelConfig{APIKey: "$SMALL_ENDPOINT_KEY"},
-	})
-	if profile.Small.APIKey != "${SMALL_ENDPOINT_KEY}" {
-		t.Fatalf("example small api key = %q, want ${SMALL_ENDPOINT_KEY}", profile.Small.APIKey)
+// TestExampleProvidersNodeCoversAllProviderKeys guards the providers section
+// the same way.
+func TestExampleProvidersNodeCoversAllProviderKeys(t *testing.T) {
+	providers := exampleProvidersNode(DefaultConfig())
+	if providers.Kind != yaml.MappingNode || len(providers.Content) != 2*len(defaultProviders) {
+		t.Fatalf("providers node = %+v, want one entry per built-in provider", providers)
+	}
+	keys := mappingKeys(t, providers.Content[1])
+	for _, name := range yamlTagNames(t, reflect.TypeFor[Provider]()) {
+		if !keys[name] {
+			t.Errorf("example provider omits yaml key %q", name)
+		}
+	}
+}
+
+// The generated example must show an env reference for a provider's key, never
+// a resolved secret.
+func TestExampleProviderAPIKeyStaysAnEnvReference(t *testing.T) {
+	t.Setenv("MITTWALD_LLM_API_KEY", "resolved-key")
+	data, err := ExampleYAML()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "resolved-key") {
+		t.Fatal("example holds a resolved API key")
+	}
+	if !strings.Contains(string(data), "api_key: ${MITTWALD_LLM_API_KEY}") {
+		t.Fatal("example does not show the mittwald key as an env reference")
 	}
 }

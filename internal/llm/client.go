@@ -131,26 +131,48 @@ type ResponseConstraints struct {
 	AllowedCorrectness []string // overall_correctness must be one of these; nil means default enum
 }
 
+// RequestSettings are the request settings that depend on the reasoning effort
+// a call runs at. The fields mirror config.ModelSettings, so one converts to
+// the other.
+type RequestSettings struct {
+	MaxTokens         *int
+	Temperature       *float64
+	TopP              *float64
+	TopK              *int
+	MinP              *float64
+	PresencePenalty   *float64
+	RepetitionPenalty *float64
+	ExtraBody         map[string]any
+}
+
 type ReviewRequest struct {
-	SystemPrompt                   string
-	UserContent                    string
-	Messages                       []Message
-	NoToolsMessages                []Message
-	Tools                          []ToolDefinition
-	Schema                         json.RawMessage
-	SchemaKind                     SchemaKind
-	Constraints                    ResponseConstraints
-	Model                          string
-	MaxTokens                      *int
-	Temperature                    *float64
-	TopP                           *float64
-	TopK                           *int
-	MinP                           *float64
-	PresencePenalty                *float64
-	RepetitionPenalty              *float64
-	ExtraBody                      map[string]any
-	ParallelToolCalls              bool
-	ReasoningEffort                string
+	SystemPrompt      string
+	UserContent       string
+	Messages          []Message
+	NoToolsMessages   []Message
+	Tools             []ToolDefinition
+	Schema            json.RawMessage
+	SchemaKind        SchemaKind
+	Constraints       ResponseConstraints
+	Model             string
+	MaxTokens         *int
+	Temperature       *float64
+	TopP              *float64
+	TopK              *int
+	MinP              *float64
+	PresencePenalty   *float64
+	RepetitionPenalty *float64
+	ExtraBody         map[string]any
+	ParallelToolCalls bool
+	ReasoningEffort   string
+	// EffortSettings returns the request settings for an attempt that runs at
+	// another reasoning effort than the request was built for; ok is false for
+	// the effort the request already holds the settings of. The effort ladder,
+	// an urgent call and finalization all change the effort, and what a model
+	// needs can differ by effort: thinking off takes other sampling, and for
+	// some models a switch in the extra body. Nil keeps the settings as they
+	// are.
+	EffortSettings                 func(effort string) (settings RequestSettings, ok bool)
 	MaxReasoning                   time.Duration
 	ReasoningSink                  ReasoningSink
 	DisableReasoningEffortFallback bool
@@ -1030,6 +1052,7 @@ func (c *OpenAIClient) reviewLadder(ctx context.Context, req *ReviewRequest, pro
 		effort := efforts[attemptIndex]
 		attemptReq := cloneReviewRequest(req)
 		attemptReq.ReasoningEffort = effort
+		applyEffortSettings(&attemptReq)
 		if req.Urgent {
 			addReasoningBudgetRetryHint(&attemptReq)
 		}
@@ -1305,6 +1328,26 @@ func appendUserHint(content, hint string) string {
 		return hint
 	}
 	return content + "\n\n" + hint
+}
+
+// applyEffortSettings gives an attempt the request settings of the effort it
+// runs at, where the request can tell them (ReviewRequest.EffortSettings).
+func applyEffortSettings(req *ReviewRequest) {
+	if req.EffortSettings == nil {
+		return
+	}
+	settings, ok := req.EffortSettings(req.ReasoningEffort)
+	if !ok {
+		return
+	}
+	req.MaxTokens = settings.MaxTokens
+	req.Temperature = settings.Temperature
+	req.TopP = settings.TopP
+	req.TopK = settings.TopK
+	req.MinP = settings.MinP
+	req.PresencePenalty = settings.PresencePenalty
+	req.RepetitionPenalty = settings.RepetitionPenalty
+	req.ExtraBody = cloneRequestExtraBody(settings.ExtraBody)
 }
 
 func fallbackReasoningEfforts(effort string) []string {
