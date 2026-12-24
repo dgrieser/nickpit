@@ -64,7 +64,7 @@ func (r *Retrier) ShouldRetry(status int) bool {
 func (r *Retrier) BackoffForHTTPStatus(attempt, status int, resp *http.Response, message string) time.Duration {
 	if status == http.StatusTooManyRequests {
 		if delay, ok := r.RateLimitMessageDelay(message); ok {
-			return delay
+			return max(delay, r.InitialBackoff)
 		}
 	}
 	return r.Backoff(attempt, resp)

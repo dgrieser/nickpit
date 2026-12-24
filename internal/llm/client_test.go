@@ -1175,6 +1175,18 @@ func TestRetrierBackoffParsesRetryAfterHTTPDate(t *testing.T) {
 	}
 }
 
+func TestRetrierBackoffFloorsRelative429Hint(t *testing.T) {
+	r := NewRetrier()
+	for message, want := range map[string]time.Duration{
+		"Try again in 1ms": r.InitialBackoff,
+		"Try again in 3s":  3 * time.Second,
+	} {
+		if got := r.BackoffForHTTPStatus(2, http.StatusTooManyRequests, nil, message); got != want {
+			t.Errorf("%q: got %s, want %s", message, got, want)
+		}
+	}
+}
+
 func TestRetrierBackoffUses429MessageResetTimeWithinCap(t *testing.T) {
 	retrier := NewRetrier()
 	stubJitter(retrier)
@@ -2261,6 +2273,30 @@ func TestClientReviewReportsPlainTextHTTPErrorBody(t *testing.T) {
 	}
 	if !strings.Contains(gotLogs, "LLM raw response body:") || !strings.Contains(gotLogs, "404 page not found") {
 		t.Fatalf("logs should include provider response body:\n%s", gotLogs)
+	}
+}
+
+func TestClientReviewNeverDisplaysRawProviderJSON(t *testing.T) {
+	for _, body := range []string{
+		`{"input":"private echo","detail":"invalid parameter"}`,
+		`{"input":"private echo` + strings.Repeat("x", 64<<10) + `","detail":"invalid parameter"}`,
+		`{"input":"private echo`,
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, body)
+		}))
+		client := NewOpenAIClient(server.URL, "token", "model")
+		var logs bytes.Buffer
+		logger := logging.New(&logs, true, false)
+		logger.SetShowProgress(true)
+		client.SetLogger(logger)
+		_, err := client.Review(t.Context(), &ReviewRequest{SystemPrompt: "system", UserContent: "user"})
+		server.Close()
+		if err == nil || !strings.Contains(err.Error(), "400 Bad Request") ||
+			strings.Contains(err.Error(), "private echo") || strings.Contains(logs.String(), "private echo") {
+			t.Errorf("unsafe or missing diagnostic for %d-byte response", len(body))
+		}
 	}
 }
 
@@ -5423,7 +5459,7 @@ func TestClientReviewStops429RetriesAfterTotalRateLimitBudget(t *testing.T) {
 	var attempts int
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		attempts++
-		http.Error(w, "Provider returned error: rate limited", http.StatusTooManyRequests)
+		http.Error(w, "Provider returned error: rate limited. Try again in 1ms", http.StatusTooManyRequests)
 	}))
 	defer server.Close()
 

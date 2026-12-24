@@ -237,6 +237,13 @@ type capture struct {
 	body   []byte
 }
 
+// JSON error envelopes can echo the entire prompt, including when a read
+// limit cuts the response short and the body is no longer valid JSON.
+func (c *capture) hasJSONBody() bool {
+	raw := bytes.TrimSpace(c.body)
+	return len(raw) > 0 && (raw[0] == '{' || raw[0] == '[' || raw[0] == '"')
+}
+
 type captureSlot struct {
 	mu  sync.Mutex
 	cap *capture
@@ -1616,7 +1623,7 @@ func (c *OpenAIClient) reviewStream(ctx context.Context, payload openai.ChatComp
 			if status := statusCodeFromError(err, capture); status > 0 {
 				statusErr := newLLMHTTPStatusError(err, capture)
 				c.logf(ctx, "LLM request failed: attempt=%d error=%v", attempt+1, statusErr)
-				if capture != nil && len(capture.body) > 0 {
+				if capture != nil && len(capture.body) > 0 && !capture.hasJSONBody() {
 					c.logMaybeJSON(ctx, "LLM raw response body:", capture.body)
 				}
 				if isRequestTooLarge(status, statusErr.message) && !requestTooLargeRetried {
@@ -2256,6 +2263,11 @@ func newLLMHTTPStatusError(err error, c *capture) *llmHTTPStatusError {
 		message = e.Message
 	} else if c != nil {
 		message = string(c.body)
+	}
+	// Older SDK versions fall back to the raw prefix on malformed or
+	// oversized JSON. Only display an extracted diagnostic in that case.
+	if c != nil && c.hasJSONBody() && bytes.HasPrefix(bytes.TrimSpace(c.body), []byte(message)) {
+		message = ""
 	}
 
 	return &llmHTTPStatusError{
