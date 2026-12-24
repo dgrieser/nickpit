@@ -2,6 +2,7 @@ package llm
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1605,8 +1606,8 @@ func (c *OpenAIClient) reviewStream(ctx context.Context, payload openai.ChatComp
 			if status := statusCodeFromError(err, capture); status > 0 {
 				statusErr := newLLMHTTPStatusError(err, capture)
 				c.logf(ctx, "LLM request failed: attempt=%d error=%v", attempt+1, statusErr)
-				if body := httpErrorBody(err, capture); len(body) > 0 {
-					c.logMaybeJSON(ctx, "LLM raw response body:", body)
+				if capture != nil && len(capture.body) > 0 {
+					c.logMaybeJSON(ctx, "LLM raw response body:", capture.body)
 				}
 				if isRequestTooLarge(status, statusErr.message) && !requestTooLargeRetried {
 					serialized, serializeErr := payload.Encode(extraBody)
@@ -2055,16 +2056,16 @@ func (c *OpenAIClient) collectStream(ctx context.Context, stream *openai.Stream,
 			if choice.FinishReason != "" {
 				lastFinishReason = string(choice.FinishReason)
 			}
-			if choice.Delta.ReasoningContent != "" {
+			if reasoning := cmp.Or(choice.Delta.ReasoningContent, choice.Delta.Reasoning); reasoning != "" {
 				if !reasoningStarted {
 					reasoningStarted = true
 					timeout.Start()
 				}
 				if s := ensureSink(); s != nil {
-					s.Append(choice.Delta.ReasoningContent)
+					s.Append(reasoning)
 				}
 				if detector != nil {
-					detector.Append(choice.Delta.ReasoningContent)
+					detector.Append(reasoning)
 				}
 			}
 			if choice.Delta.Content != "" {
@@ -2237,19 +2238,19 @@ func statusCodeFromError(err error, c *capture) int {
 
 func newLLMHTTPStatusError(err error, c *capture) *llmHTTPStatusError {
 	statusCode := statusCodeFromError(err, c)
-	status := ""
-	if c != nil {
-		status = c.status
-	}
-	message := ""
-
+	var status, message string
 	if e, ok := errors.AsType[*ai.Error](err); ok {
 		message = e.Message
 	}
-	if message == "" && c != nil {
-		message = providerErrorMessage(c.body)
-		if message == "" {
-			message = cleanHTTPErrorText(string(c.body))
+	if c != nil {
+		status = c.status
+		// Keep the SDK's extracted error.message. For other envelopes it
+		// returns the raw body (possibly truncated), including echoed input.
+		if message == "" || bytes.HasPrefix(bytes.TrimSpace(c.body), []byte(message)) {
+			message = providerErrorMessage(c.body)
+			if message == "" {
+				message = string(c.body)
+			}
 		}
 	}
 	message = cleanHTTPErrorText(message)
@@ -2260,13 +2261,6 @@ func newLLMHTTPStatusError(err error, c *capture) *llmHTTPStatusError {
 		message:    message,
 		cause:      err,
 	}
-}
-
-func httpErrorBody(err error, c *capture) []byte {
-	if c != nil && len(c.body) > 0 {
-		return c.body
-	}
-	return nil
 }
 
 func formatHTTPStatus(code int, status string) string {

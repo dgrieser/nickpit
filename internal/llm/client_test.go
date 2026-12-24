@@ -1735,6 +1735,40 @@ func TestClientReviewStreamsReasoningToLogger(t *testing.T) {
 	}
 }
 
+func TestClientReviewStreamsReasoningAlias(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		delta map[string]string
+	}{
+		{"reasoning only", map[string]string{"reasoning": "thinking"}},
+		{"prefer reasoning_content", map[string]string{"reasoning_content": "thinking", "reasoning": "duplicate"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				writeSSEChunk(t, w, map[string]any{
+					"choices": []map[string]any{{"index": 0, "delta": tt.delta}},
+				})
+				writeValidReviewSSE(t, w)
+			}))
+			defer server.Close()
+
+			var sink BufferedReasoningSink
+			client := NewOpenAIClient(server.URL, "token", "model")
+			resp, err := client.Review(t.Context(), &ReviewRequest{
+				SystemPrompt:  "system",
+				UserContent:   "user",
+				ReasoningSink: &sink,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !resp.Reasoned || sink.String() != "thinking" {
+				t.Fatalf("reasoned = %t, reasoning = %q", resp.Reasoned, sink.String())
+			}
+		})
+	}
+}
+
 func TestClientReviewDoesNotEndExternalReasoningSink(t *testing.T) {
 	requests := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -2159,6 +2193,20 @@ func TestClientReviewReportsPlainTextHTTPErrorBody(t *testing.T) {
 	}
 	if !strings.Contains(gotLogs, "LLM raw response body:") || !strings.Contains(gotLogs, "404 page not found") {
 		t.Fatalf("logs should include provider response body:\n%s", gotLogs)
+	}
+}
+
+func TestClientReviewReportsProviderDetailWithoutOtherFields(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"detail":"invalid parameter","input":"echoed prompt"}`)
+	}))
+	defer server.Close()
+
+	client := NewOpenAIClient(server.URL, "token", "model")
+	_, err := client.Review(t.Context(), &ReviewRequest{SystemPrompt: "system", UserContent: "user"})
+	if err == nil || err.Error() != "llm: api returned 400 Bad Request: invalid parameter" {
+		t.Fatalf("unexpected provider error: %v", err)
 	}
 }
 

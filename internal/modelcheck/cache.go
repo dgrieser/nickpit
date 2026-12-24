@@ -1,13 +1,16 @@
 package modelcheck
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mittwald/cli-kit/ai/probe"
+	"github.com/mittwald/cli-kit/fsx"
 
 	"github.com/dgrieser/nickpit/internal/config"
 	"github.com/dgrieser/nickpit/internal/model"
@@ -56,9 +59,41 @@ func ReadCachedCapability(path, baseURL, model, settings string) (config.ModelCa
 	return cache(path).Lookup(NormalizeBaseURL(baseURL), model, settings)
 }
 
+// Each call creates its own probe.Cache, so serialize the read-modify-write
+// sequence across instances, including recovery from a malformed file.
+var cacheWriteMu sync.Mutex
+
 func WriteCachedCapability(path, baseURL, settings string, capability config.ModelCapabilities, detectedAt time.Time) error {
+	cacheWriteMu.Lock()
+	defer cacheWriteMu.Unlock()
+
 	capability.Model = NormalizeModel(capability.Model)
-	return cache(path).Store(probe.Entry[config.ModelCapabilities]{BaseURL: NormalizeBaseURL(baseURL), Settings: settings, Capability: capability, DetectedAt: detectedAt})
+	c := cache(path)
+	entry := probe.Entry[config.ModelCapabilities]{
+		BaseURL:    NormalizeBaseURL(baseURL),
+		Settings:   settings,
+		Capability: capability,
+		DetectedAt: detectedAt,
+	}
+	err := c.Store(entry)
+	if err == nil {
+		return nil
+	}
+	// Recheck through Lookup to distinguish decoding failures (including
+	// untyped time.Time errors) from a failed write or a concurrent repair.
+	// Lookup reads the file and decodes it, returning os.ErrNotExist directly
+	// for a missing file and wrapping *os.PathError for other read failures.
+	_, _, readErr := c.Lookup(entry.BaseURL, capability.Model, settings)
+	if readErr == nil || errors.Is(readErr, os.ErrNotExist) {
+		return err
+	}
+	if _, ok := errors.AsType[*os.PathError](readErr); ok {
+		return err
+	}
+	if err := fsx.WriteFile(path, []byte("{}\n"), 0o600); err != nil {
+		return err
+	}
+	return c.Store(entry)
 }
 
 func CapabilityFromResult(result Result) config.ModelCapabilities {
