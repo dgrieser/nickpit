@@ -1375,12 +1375,16 @@ func normalizeProfile(profile Profile) (Profile, error) {
 	if profile.Model == "" {
 		return profile, ErrNoModel
 	}
-	if profile.BaseURL == "" {
+	if model.NormalizeBaseURL(profile.BaseURL) == "" {
 		return profile, ErrNoBaseURL
 	}
-	// A small model on the profile's provider has the endpoint checked above.
-	// One on a provider of its own needs that provider's.
-	if profile.Small.own.bound && profile.Small.own.BaseURL == "" && profile.Small.BaseURL == "" {
+	if profile.Small.BaseURL != "" {
+		smallEndpoint = profile.Small.BaseURL
+	}
+	if model.NormalizeBaseURL(smallEndpoint) == "" {
+		if !profile.Small.own.bound {
+			return profile, ErrNoSmallBaseURL
+		}
 		return profile, fmt.Errorf("%w (small.provider %q)", ErrNoSmallBaseURL, profile.Small.Provider)
 	}
 	return profile, nil

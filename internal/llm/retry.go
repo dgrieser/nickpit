@@ -71,11 +71,13 @@ func (r *Retrier) BackoffForHTTPStatus(attempt, status int, resp *http.Response,
 }
 
 func (r *Retrier) Backoff(attempt int, resp *http.Response) time.Duration {
-	ceiling := r.MaxRateLimitDelay()
-	if ceiling <= 0 {
-		ceiling = r.MaxBackoff
+	rt := ai.Retrier{
+		InitialBackoff: r.InitialBackoff,
+		MaxBackoff:     r.MaxBackoff,
+		MaxRetryAfter:  r.MaxRateLimitDelay(),
+		Now:            r.now,
+		Random:         r.rand,
 	}
-	rt := ai.Retrier{InitialBackoff: r.InitialBackoff, MaxBackoff: r.MaxBackoff, MaxRetryAfter: ceiling, Now: r.now, Random: r.rand}
 	return rt.Backoff(attempt, resp)
 }
 

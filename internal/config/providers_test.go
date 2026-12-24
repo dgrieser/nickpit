@@ -382,6 +382,36 @@ providers:
 	}
 }
 
+func TestLoadRejectsEmptyNormalizedEndpoints(t *testing.T) {
+	path := writeConfig(t, `
+providers:
+  missing:
+    base_url: " /// "
+profiles:
+  primary:
+    provider: missing
+    model: model
+  split:
+    provider: mittwald
+    model: model
+    small:
+      provider: missing
+      model: small-model
+`)
+	for _, tt := range []struct {
+		profile string
+		want    error
+	}{
+		{"primary", ErrNoBaseURL},
+		{"split", ErrNoSmallBaseURL},
+	} {
+		_, _, err := Load(path, Overrides{Profile: tt.profile})
+		if !errors.Is(err, tt.want) {
+			t.Errorf("%s: got %v, want %v", tt.profile, err, tt.want)
+		}
+	}
+}
+
 // A small model on a provider without an endpoint cannot send a request. That
 // is a missing LLM endpoint like the profile's own, reported when the config is
 // loaded rather than by a malformed request URL.

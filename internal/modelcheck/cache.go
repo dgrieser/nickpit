@@ -1,7 +1,6 @@
 package modelcheck
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,7 +9,6 @@ import (
 	"time"
 
 	"github.com/mittwald/cli-kit/ai/probe"
-	"github.com/mittwald/cli-kit/fsx"
 
 	"github.com/dgrieser/nickpit/internal/config"
 	"github.com/dgrieser/nickpit/internal/model"
@@ -52,7 +50,11 @@ func FindProfileCapabilityFor(profile config.Profile, model string) (config.Mode
 }
 
 func cache(path string) *probe.Cache[config.ModelCapabilities] {
-	return &probe.Cache[config.ModelCapabilities]{Path: path, Model: func(v config.ModelCapabilities) string { return v.Model }}
+	return &probe.Cache[config.ModelCapabilities]{
+		Path:           path,
+		Model:          func(v config.ModelCapabilities) string { return v.Model },
+		ReplaceCorrupt: true,
+	}
 }
 
 func ReadCachedCapability(path, baseURL, model, settings string) (config.ModelCapabilities, bool, error) {
@@ -68,32 +70,12 @@ func WriteCachedCapability(path, baseURL, settings string, capability config.Mod
 	defer cacheWriteMu.Unlock()
 
 	capability.Model = NormalizeModel(capability.Model)
-	c := cache(path)
-	entry := probe.Entry[config.ModelCapabilities]{
+	return cache(path).Store(probe.Entry[config.ModelCapabilities]{
 		BaseURL:    NormalizeBaseURL(baseURL),
 		Settings:   settings,
 		Capability: capability,
 		DetectedAt: detectedAt,
-	}
-	err := c.Store(entry)
-	if err == nil {
-		return nil
-	}
-	// Recheck through Lookup to distinguish decoding failures (including
-	// untyped time.Time errors) from a failed write or a concurrent repair.
-	// Lookup reads the file and decodes it, returning os.ErrNotExist directly
-	// for a missing file and wrapping *os.PathError for other read failures.
-	_, _, readErr := c.Lookup(entry.BaseURL, capability.Model, settings)
-	if readErr == nil || errors.Is(readErr, os.ErrNotExist) {
-		return err
-	}
-	if _, ok := errors.AsType[*os.PathError](readErr); ok {
-		return err
-	}
-	if err := fsx.WriteFile(path, []byte("{}\n"), 0o600); err != nil {
-		return err
-	}
-	return c.Store(entry)
+	})
 }
 
 func CapabilityFromResult(result Result) config.ModelCapabilities {

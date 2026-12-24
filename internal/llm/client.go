@@ -460,11 +460,18 @@ func NewOpenAIClient(baseURL, apiKey, modelName string) *OpenAIClient {
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 
+	// cli-kit defaults an empty URL to OpenAI. Never send another provider's
+	// credentials or review content to an implicit destination.
+	baseURL = model.NormalizeBaseURL(baseURL)
+	var endpoint *ai.Endpoint
+	if baseURL != "" {
+		endpoint = ai.NewOpenAI(ai.Config{APIKey: apiKey, BaseURL: baseURL, HTTPClient: httpClient})
+	}
 	return &OpenAIClient{
-		baseURL:    model.NormalizeBaseURL(baseURL),
+		baseURL:    baseURL,
 		model:      modelName,
 		httpClient: httpClient,
-		endpoint:   ai.NewOpenAI(ai.Config{APIKey: apiKey, BaseURL: model.NormalizeBaseURL(baseURL), HTTPClient: httpClient}),
+		endpoint:   endpoint,
 		retrier:    NewRetrier(),
 		transport:  transport,
 	}
@@ -685,6 +692,9 @@ func setRequestExtraBodyField(extraBody map[string]any, key string, value any) m
 func (c *OpenAIClient) Review(ctx context.Context, req *ReviewRequest) (*ReviewResponse, error) {
 	if req == nil {
 		return nil, fmt.Errorf("llm: nil review request")
+	}
+	if c.endpoint == nil {
+		return nil, fmt.Errorf("llm: missing base URL")
 	}
 	// One retryProgress spans the whole call, the reasoning-effort ladder in
 	// reviewLadder included, so the outcome is reported once per call instead of
@@ -2239,26 +2249,19 @@ func statusCodeFromError(err error, c *capture) int {
 func newLLMHTTPStatusError(err error, c *capture) *llmHTTPStatusError {
 	statusCode := statusCodeFromError(err, c)
 	var status, message string
-	if e, ok := errors.AsType[*ai.Error](err); ok {
-		message = e.Message
-	}
 	if c != nil {
 		status = c.status
-		// Keep the SDK's extracted error.message. For other envelopes it
-		// returns the raw body (possibly truncated), including echoed input.
-		if message == "" || bytes.HasPrefix(bytes.TrimSpace(c.body), []byte(message)) {
-			message = providerErrorMessage(c.body)
-			if message == "" {
-				message = string(c.body)
-			}
-		}
 	}
-	message = cleanHTTPErrorText(message)
+	if e, ok := errors.AsType[*ai.Error](err); ok {
+		message = e.Message
+	} else if c != nil {
+		message = string(c.body)
+	}
 
 	return &llmHTTPStatusError{
 		statusCode: statusCode,
 		status:     status,
-		message:    message,
+		message:    cleanHTTPErrorText(message),
 		cause:      err,
 	}
 }
@@ -2275,39 +2278,6 @@ func formatHTTPStatus(code int, status string) string {
 		return fmt.Sprintf("%d %s", code, text)
 	}
 	return fmt.Sprintf("%d", code)
-}
-
-func providerErrorMessage(body []byte) string {
-	if len(body) == 0 {
-		return ""
-	}
-	var value any
-	if err := json.Unmarshal(body, &value); err != nil {
-		return ""
-	}
-	return cleanHTTPErrorText(providerErrorMessageValue(value))
-}
-
-func providerErrorMessageValue(value any) string {
-	switch typed := value.(type) {
-	case map[string]any:
-		for _, key := range []string{"message", "detail", "error_description", "error"} {
-			if message := providerErrorMessageValue(typed[key]); message != "" {
-				return message
-			}
-		}
-	case []any:
-		var parts []string
-		for _, item := range typed {
-			if message := providerErrorMessageValue(item); message != "" {
-				parts = append(parts, message)
-			}
-		}
-		return strings.Join(parts, ", ")
-	case string:
-		return typed
-	}
-	return ""
 }
 
 func cleanHTTPErrorText(text string) string {
@@ -2345,20 +2315,20 @@ func isReasoningOnlyPeerInternalStreamError(err *streamReadError) bool {
 	if !err.partial.reasoned || err.partial.sawContent || err.partial.sawToolCalls {
 		return false
 	}
-	message := err.Error()
-	return strings.Contains(message, "stream error:") &&
-		strings.Contains(message, "INTERNAL_ERROR") &&
-		strings.Contains(message, "received from peer")
+	return isPeerInternalStreamError(err)
 }
 
 func retryableStreamReadError(err *streamReadError) bool {
-	if err == nil {
-		return false
-	}
-	if err.retryable {
-		return true
-	}
+	return err != nil && (err.retryable || isPeerInternalStreamError(err))
+}
+
+func isPeerInternalStreamError(err error) bool {
 	message := err.Error()
+	// StreamError.Error deliberately hides provider text. Inspect it only
+	// for classification and keep the original safe error for callers.
+	if e, ok := errors.AsType[*openai.StreamError](err); ok {
+		message = e.Message
+	}
 	return strings.Contains(message, "stream error:") &&
 		strings.Contains(message, "INTERNAL_ERROR") &&
 		strings.Contains(message, "received from peer")

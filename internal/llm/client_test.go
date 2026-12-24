@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/mittwald/cli-kit/ai/retryafter"
@@ -843,6 +844,19 @@ func TestClientReviewRetriesRequestTooLargeOnceWithTrimmedPayload(t *testing.T) 
 }
 
 func TestClientReviewRetriesPromptTooLong400OnceWithTrimmedPayload(t *testing.T) {
+	for _, body := range []string{
+		"Your prompt is too long. Please reduce the length and try again.",
+		`{"error":"Bad Request","message":"Your prompt is too long."}`,
+		`{"message":"Bad Request","error":{"message":"Your prompt is too long."}}`,
+	} {
+		t.Run(body, func(t *testing.T) {
+			testPromptTooLongRetry(t, body)
+		})
+	}
+}
+
+func testPromptTooLongRetry(t *testing.T, errorBody string) {
+	t.Helper()
 	var attempts int
 	var bodySizes []int
 	var secondMessages []map[string]any
@@ -854,7 +868,7 @@ func TestClientReviewRetriesPromptTooLong400OnceWithTrimmedPayload(t *testing.T)
 		}
 		bodySizes = append(bodySizes, len(body))
 		if attempts == 1 {
-			http.Error(w, "Your prompt is too long. Please reduce the length and try again.", http.StatusBadRequest)
+			http.Error(w, errorBody, http.StatusBadRequest)
 			return
 		}
 		var payload map[string]any
@@ -1061,6 +1075,34 @@ func TestRetrierBackoffCapsAtConfiguredBounds(t *testing.T) {
 	resp.Header.Set("Retry-After", "0")
 	if got := retrier.Backoff(0, resp); got != time.Second {
 		t.Fatalf("retry-after floor backoff = %v", got)
+	}
+}
+
+func TestRetrierBackoffScopesRateLimitHeaders(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		status     int
+		limit      time.Duration
+		retryAfter string
+		want       time.Duration
+	}{
+		{"unavailable", 503, time.Minute, "", time.Second},
+		{"disabled", 429, 0, "", time.Second},
+		{"enabled", 429, time.Minute, "", 20 * time.Second},
+		{"retry after on 503", 503, time.Minute, "10", 10 * time.Second},
+		{"retry after when disabled", 429, 0, "10", 10 * time.Second},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r := NewRetrier()
+			stubJitter(r)
+			r.SetMaxRateLimitDelay(tt.limit)
+			resp := &http.Response{StatusCode: tt.status, Header: http.Header{}}
+			resp.Header.Set("X-RateLimit-Reset", "20")
+			resp.Header.Set("Retry-After", tt.retryAfter)
+			if got := r.BackoffForHTTPStatus(0, tt.status, resp, ""); got != tt.want {
+				t.Fatalf("delay = %s, want %s", got, tt.want)
+			}
+		})
 	}
 }
 
@@ -2157,6 +2199,32 @@ func TestClientReviewReportsMissingFields(t *testing.T) {
 		if !hasField(want) {
 			t.Fatalf("missing field %q not reported, got %v", want, invalidResp.MissingFields)
 		}
+	}
+}
+
+func TestClientReviewRejectsEmptyNormalizedBaseURL(t *testing.T) {
+	for _, baseURL := range []string{"", "   ", " /// "} {
+		client := NewOpenAIClient(baseURL, "token", "model")
+		client.transport.base = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			t.Errorf("base URL %q sent a request to %s", baseURL, req.URL.Host)
+			return nil, errors.New("unexpected request")
+		})
+		_, err := client.Review(t.Context(), &ReviewRequest{UserContent: "private diff"})
+		if err == nil || !strings.Contains(err.Error(), "base URL") {
+			t.Errorf("base URL %q: got %v, want missing base URL error", baseURL, err)
+		}
+	}
+}
+
+func TestClientReviewEmptyErrorBodyReportsStatusOnce(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer server.Close()
+	client := NewOpenAIClient(server.URL, "token", "model")
+	_, err := client.Review(t.Context(), &ReviewRequest{UserContent: "user"})
+	if err == nil || err.Error() != "llm: api returned 400 Bad Request" {
+		t.Fatalf("unexpected provider error: %v", err)
 	}
 }
 
@@ -4158,6 +4226,62 @@ func TestClientReviewRetriesRetryableStatus(t *testing.T) {
 	}
 	if resp.TokensUsed.TotalTokens != 6 {
 		t.Fatalf("total tokens = %d", resp.TokensUsed.TotalTokens)
+	}
+}
+
+func TestClientReviewStreamFailureRecovery(t *testing.T) {
+	const partial = `data: {"choices":[{"delta":{"content":"unfin`
+	const peerError = "stream error: stream ID 57; INTERNAL_ERROR; received from peer"
+	peerEvent := sseChunk(t, map[string]any{"error": map[string]string{"message": peerError}})
+	reasoning := "data: " + `{"choices":[{"delta":{"reasoning":"thinking"}}]}` + "\n\n"
+	content := "data: " + `{"choices":[{"delta":{"content":"partial"}}]}` + "\n\n"
+	for _, tt := range []struct {
+		name        string
+		stream      string
+		readErr     error
+		wantEfforts string
+	}{
+		{"truncated event", partial, io.ErrUnexpectedEOF, "high,high"},
+		{"truncated final line", partial, io.EOF, "high,high"},
+		{"peer reset mid-line", reasoning + partial, errors.New(peerError), "high,medium"},
+		{"reported peer reset during reasoning", reasoning + peerEvent, io.EOF, "high,medium"},
+		{"reported peer reset during output", content + peerEvent, io.EOF, "high,high"},
+		{"malformed complete event", partial + "\n\n", io.EOF, "high"},
+		{"malformed event before truncation", partial + "\n\n" + partial, io.ErrUnexpectedEOF, "high"},
+		{"other provider error", "data: " + `{"error":{"message":"private provider text"}}` + "\n\n", io.EOF, "high"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			client := NewOpenAIClient("http://example.test", "token", "model")
+			client.retrier.InitialBackoff = time.Millisecond
+			var efforts []string
+			client.transport.base = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				var payload openai.ChatCompletionRequest
+				if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+					t.Fatal(err)
+				}
+				_ = req.Body.Close()
+				efforts = append(efforts, payload.ReasoningEffort)
+				// Return data and the terminal error in the same read.
+				body := io.NopCloser(iotest.DataErrReader(&errorAfterReader{
+					reader: bytes.NewReader([]byte(tt.stream)), err: tt.readErr,
+				}))
+				if len(efforts) > 1 {
+					body = io.NopCloser(strings.NewReader(validReviewStream(t)))
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: body, Request: req}, nil
+			})
+			_, err := client.Review(t.Context(), &ReviewRequest{UserContent: "user", ReasoningEffort: "high"})
+			if got := strings.Join(efforts, ","); got != tt.wantEfforts {
+				t.Fatalf("efforts = %s, want %s (err=%v)", got, tt.wantEfforts, err)
+			}
+			if tt.wantEfforts == "high" {
+				if err == nil || strings.Contains(err.Error(), "private provider text") {
+					t.Fatalf("expected safe stream failure, got %v", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 
