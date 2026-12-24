@@ -240,7 +240,7 @@ type capture struct {
 // JSON error envelopes can echo the entire prompt, including when a read
 // limit cuts the response short and the body is no longer valid JSON.
 func (c *capture) hasJSONBody() bool {
-	raw := bytes.TrimSpace(c.body)
+	raw := bytes.TrimSpace(bytes.TrimPrefix(bytes.TrimSpace(c.body), []byte("\uFEFF")))
 	return len(raw) > 0 && (raw[0] == '{' || raw[0] == '[' || raw[0] == '"')
 }
 
@@ -2261,13 +2261,8 @@ func newLLMHTTPStatusError(err error, c *capture) *llmHTTPStatusError {
 	}
 	if e, ok := errors.AsType[*ai.Error](err); ok {
 		message = e.Message
-	} else if c != nil {
+	} else if c != nil && !c.hasJSONBody() {
 		message = string(c.body)
-	}
-	// Older SDK versions fall back to the raw prefix on malformed or
-	// oversized JSON. Only display an extracted diagnostic in that case.
-	if c != nil && c.hasJSONBody() && bytes.HasPrefix(bytes.TrimSpace(c.body), []byte(message)) {
-		message = ""
 	}
 
 	return &llmHTTPStatusError{

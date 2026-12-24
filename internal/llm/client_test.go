@@ -844,6 +844,9 @@ func TestClientReviewRetriesRequestTooLargeOnceWithTrimmedPayload(t *testing.T) 
 }
 
 func TestClientReviewRetriesPromptTooLong400OnceWithTrimmedPayload(t *testing.T) {
+	t.Run("detail after large echoed input", func(t *testing.T) {
+		testPromptTooLongRetry(t, `{"input":"`+strings.Repeat("x", 64<<10)+`","detail":"prompt too long"}`)
+	})
 	for _, body := range []string{
 		"Your prompt is too long. Please reduce the length and try again.",
 		`{"error":"Bad Request","message":"Your prompt is too long."}`,
@@ -2279,6 +2282,7 @@ func TestClientReviewReportsPlainTextHTTPErrorBody(t *testing.T) {
 func TestClientReviewNeverDisplaysRawProviderJSON(t *testing.T) {
 	for _, body := range []string{
 		`{"input":"private echo","detail":"invalid parameter"}`,
+		"\uFEFF " + `{"input":"private echo","detail":"invalid parameter"}`,
 		`{"input":"private echo` + strings.Repeat("x", 64<<10) + `","detail":"invalid parameter"}`,
 		`{"input":"private echo`,
 	} {
@@ -2297,6 +2301,28 @@ func TestClientReviewNeverDisplaysRawProviderJSON(t *testing.T) {
 			strings.Contains(err.Error(), "private echo") || strings.Contains(logs.String(), "private echo") {
 			t.Errorf("unsafe or missing diagnostic for %d-byte response", len(body))
 		}
+	}
+}
+
+func TestClientReviewDoesNotRetryJSONErrorOnHTTP200(t *testing.T) {
+	var attempts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		attempts.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"error":{"message":"private invalid parameter"}}`+"\n")
+	}))
+	defer server.Close()
+
+	client := NewOpenAIClient(server.URL, "token", "model")
+	client.retrier.InitialBackoff = time.Millisecond
+	client.retrier.MaxBackoff = time.Millisecond
+	_, err := client.Review(t.Context(), &ReviewRequest{UserContent: "user"})
+	provider, ok := errors.AsType[*openai.StreamError](err)
+	if !ok || provider.Message != "private invalid parameter" || strings.Contains(err.Error(), "private") {
+		t.Fatalf("expected a redacted provider error, got %v", err)
+	}
+	if got := attempts.Load(); got != 1 {
+		t.Fatalf("attempts = %d, want 1", got)
 	}
 }
 
