@@ -3,6 +3,7 @@ package tools
 import (
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"sort"
 	"strings"
 
@@ -266,6 +267,26 @@ func lookupEntry(name string) (catalogEntry, bool) {
 		}
 	}
 	return catalogEntry{}, false
+}
+
+// NormalizeIntegerArguments rewrites integral decimal and exponent forms
+// only for catalog integer parameters. Leave invalid values for the tool's
+// typed decoder so the caller receives its usual schema feedback.
+func NormalizeIntegerArguments(name string, args map[string]any) {
+	entry, _ := lookupEntry(name)
+	for _, param := range entry.Parameters {
+		if param.Type != "integer" {
+			continue
+		}
+		number, ok := args[param.Name].(json.Number)
+		if !ok || !strings.ContainsAny(number.String(), ".eE") {
+			continue
+		}
+		// A float64 would round 5.0000000000000001 to 5.
+		if value, ok := new(big.Rat).SetString(number.String()); ok && value.IsInt() && value.Num().IsInt64() {
+			args[param.Name] = value.Num().Int64()
+		}
+	}
 }
 
 func (entry catalogEntry) apiDescription() string {

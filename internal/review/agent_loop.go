@@ -2,6 +2,7 @@ package review
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/dgrieser/nickpit/internal/logging"
 	"github.com/dgrieser/nickpit/internal/model"
 	"github.com/dgrieser/nickpit/internal/retrieval"
+	"github.com/dgrieser/nickpit/internal/tools"
 )
 
 type agentLoopRequest struct {
@@ -678,8 +680,7 @@ func filterAgentToolCalls(toolCalls []llm.ToolCall, tools []llm.ToolDefinition) 
 	valid := make([]llm.ToolCall, 0, len(toolCalls))
 	dropped := 0
 	for _, toolCall := range toolCalls {
-		if validAgentToolCall(toolCall, knownTools) {
-			toolCall.Arguments, _ = llm.NormalizeToolCallArguments(toolCall.Arguments)
+		if normalizeAgentToolCall(&toolCall, knownTools) {
 			valid = append(valid, toolCall)
 		} else {
 			dropped++
@@ -688,17 +689,29 @@ func filterAgentToolCalls(toolCalls []llm.ToolCall, tools []llm.ToolDefinition) 
 	return valid, dropped
 }
 
-func validAgentToolCall(toolCall llm.ToolCall, knownTools map[string]struct{}) bool {
+func normalizeAgentToolCall(toolCall *llm.ToolCall, knownTools map[string]struct{}) bool {
 	if strings.TrimSpace(toolCall.ID) == "" || strings.TrimSpace(toolCall.Name) == "" {
 		return false
 	}
 	if _, ok := knownTools[toolCall.Name]; !ok {
 		return false
 	}
-	var args map[string]any
-	if err := llm.LenientUnmarshal(toolCall.Arguments, &args); err != nil {
+	normalized, ok := llm.NormalizeToolCallArguments(toolCall.Arguments)
+	if !ok {
 		return false
 	}
+	dec := json.NewDecoder(strings.NewReader(normalized))
+	dec.UseNumber()
+	var args map[string]any
+	if err := dec.Decode(&args); err != nil {
+		return false
+	}
+	tools.NormalizeIntegerArguments(toolCall.Name, args)
+	encoded, err := json.Marshal(args)
+	if err != nil {
+		return false
+	}
+	toolCall.Arguments = string(encoded)
 	switch toolCall.Name {
 	case "inspect_file":
 		return nonEmptyStringArg(args, "path")

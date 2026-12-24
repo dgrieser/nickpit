@@ -22,6 +22,38 @@ import (
 	"github.com/dgrieser/nickpit/internal/toollimits"
 )
 
+func TestFilterAgentToolCallsNormalizesIntegerParameters(t *testing.T) {
+	tools := []llm.ToolDefinition{{Name: "search"}, {Name: "list_files"}}
+	calls := []llm.ToolCall{
+		{ID: "a", Name: "search", Arguments: `{"query":"foo","max_results":5.0,"context_lines":0.0,"id":9007199254740993,"weight":1.20}`},
+		{ID: "b", Name: "list_files", Arguments: `{"depth":30e-1}`},
+		{ID: "c", Name: "search", Arguments: `{"query":"foo","max_results":5.0000000000000001}`},
+		{ID: "d", Name: "search", Arguments: `{"query":"foo","max_results":1e-1}`},
+		{ID: "e", Name: "search", Arguments: `{"query":"foo","max_results":9223372036854775808}`},
+		{ID: "f", Name: "search", Arguments: `{"query":"foo","max_results":"5"}`},
+	}
+	got, dropped := filterAgentToolCalls(calls, tools)
+	if len(got) != len(calls) || dropped != 0 {
+		t.Fatalf("got %v, dropped %d", got, dropped)
+	}
+	var args searchToolArgs
+	if err := parseToolArguments("search", got[0].Arguments, &args); err != nil {
+		t.Fatal(err)
+	}
+	if args.MaxResults != 5 || args.ContextLines == nil || *args.ContextLines != 0 ||
+		!strings.Contains(got[0].Arguments, `"id":9007199254740993`) ||
+		!strings.Contains(got[0].Arguments, `"weight":1.20`) || got[1].Arguments != `{"depth":3}` {
+		t.Fatalf("unexpected normalized tool calls: %v", got)
+	}
+	for _, invalid := range got[2:] {
+		var dst searchToolArgs
+		err := parseToolArguments("search", invalid.Arguments, &dst)
+		if err == nil || !strings.Contains(err.Error(), "expected "+toolArgumentSchema("search")) {
+			t.Errorf("missing schema feedback for %s: %v", invalid.Arguments, err)
+		}
+	}
+}
+
 func writeRepoFile(t *testing.T, root, rel, content string) {
 	t.Helper()
 	path := filepath.Join(root, rel)
