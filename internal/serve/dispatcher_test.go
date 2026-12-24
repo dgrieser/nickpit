@@ -723,6 +723,10 @@ func TestEnqueueCapOverflowCleanupIsBounded(t *testing.T) {
 		emojiGate: make(chan struct{}),
 	}
 	dispatcher, _, group := newWorkerEnv(t, fake, workerCfg())
+	t.Cleanup(func() {
+		close(fake.emojiGate)
+		dispatcher.Shutdown(0)
+	})
 
 	first := commandEvent(7, "sha-1", group, 0)
 	first.AckNoteIDs = make([]int, maxAckNotes)
@@ -730,15 +734,22 @@ func TestEnqueueCapOverflowCleanupIsBounded(t *testing.T) {
 		first.AckNoteIDs[i] = i + 1
 	}
 	dispatcher.Enqueue(first)
-	for i := range ackCleanupQueueCapacity + maxAckCleanupWorkers + 32 {
+	enqueueOverflow := func(i int) {
 		noteID := 10_000 + i
 		fake.preAward(7, noteID, "eyes")
 		dispatcher.Enqueue(commandEvent(7, "sha-2", group, noteID))
 	}
-
+	for i := range ackCleanupQueueCapacity {
+		enqueueOverflow(i)
+	}
+	// Let all workers take a job and block at the gate before refilling
+	// their slots. Otherwise late workers can drain a previously full queue.
 	waitFor(t, 3*time.Second, func() bool {
 		return fake.emojiArrived.Load() == maxAckCleanupWorkers
 	})
+	for i := range maxAckCleanupWorkers + 32 {
+		enqueueOverflow(ackCleanupQueueCapacity + i)
+	}
 	dispatcher.cleanupMu.Lock()
 	workers := dispatcher.cleanupWorkers
 	queued := len(dispatcher.cleanupQueue)
@@ -752,9 +763,6 @@ func TestEnqueueCapOverflowCleanupIsBounded(t *testing.T) {
 	if requests := fake.emojiArrived.Load(); requests != maxAckCleanupWorkers {
 		t.Fatalf("live cleanup requests = %d, want at most %d", requests, maxAckCleanupWorkers)
 	}
-
-	close(fake.emojiGate)
-	dispatcher.Shutdown(0)
 }
 
 // Cleanup-only states remain admitted work even though they no longer occupy
