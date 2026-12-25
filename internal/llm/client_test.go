@@ -852,6 +852,8 @@ func TestClientReviewRetriesPromptTooLong400OnceWithTrimmedPayload(t *testing.T)
 		`{"error":"Bad Request","message":"Your prompt is too long."}`,
 		`{"msg":"prompt too long"}`,
 		`{"message":"Bad Request","error":{"message":"Your prompt is too long."}}`,
+		`{"error":{"detail":"Bad request","input":"private"},"message":"prompt too long"}`,
+		`{"error":{"detail":"prompt too long"},"message":"Bad request"}`,
 		`{"error":{"code":"context_length_exceeded","message":"Bad request"}}`,
 		`{"code":"context_length_exceeded","message":"Bad request"}`,
 		`{"error":{"type":"context_length_exceeded"}}`,
