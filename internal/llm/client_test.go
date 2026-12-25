@@ -850,11 +850,14 @@ func TestClientReviewRetriesPromptTooLong400OnceWithTrimmedPayload(t *testing.T)
 	for _, body := range []string{
 		"Your prompt is too long. Please reduce the length and try again.",
 		`{"error":"Bad Request","message":"Your prompt is too long."}`,
+		`{"msg":"prompt too long"}`,
 		`{"message":"Bad Request","error":{"message":"Your prompt is too long."}}`,
 		`{"error":{"code":"context_length_exceeded","message":"Bad request"}}`,
 		`{"code":"context_length_exceeded","message":"Bad request"}`,
 		`{"error":{"type":"context_length_exceeded"}}`,
 		`{"type":"context_length_exceeded"}`,
+		`{"detail":[{"type":"context_length_exceeded"}]}`,
+		`{"detail":[{"code":"context_length_exceeded"}]}`,
 		`{"detail":[{"msg":"prompt too long","input":"private"}]}`,
 	} {
 		t.Run(body, func(t *testing.T) {
