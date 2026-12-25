@@ -2485,8 +2485,10 @@ func parseXMLToolCallArgumentValue(value string) any {
 	if parsed, err := strconv.Atoi(value); err == nil {
 		return parsed
 	}
-	if parsed, err := strconv.ParseFloat(value, 64); err == nil {
-		return parsed
+	// Keep the decimal spelling for the same exact-number handling used
+	// for structured calls, including numbers outside the range of int.
+	if value != "" && (value[0] == '-' || value[0] >= '0' && value[0] <= '9') && json.Valid([]byte(value)) {
+		return json.Number(value)
 	}
 	switch value {
 	case "true":
@@ -2498,15 +2500,13 @@ func parseXMLToolCallArgumentValue(value string) any {
 }
 
 func canonicalToolCallKey(call ToolCall) string {
-	var args any
-	if err := json.Unmarshal([]byte(call.Arguments), &args); err != nil {
-		return call.Name + "\x00" + call.Arguments
+	// Use the same lossless normalization as the agent loop. Decoding
+	// through float64 can collapse distinct calls before validation.
+	normalized, ok := NormalizeToolCallArguments(call.Arguments)
+	if !ok {
+		normalized = call.Arguments
 	}
-	normalized, err := json.Marshal(args)
-	if err != nil {
-		return call.Name + "\x00" + call.Arguments
-	}
-	return call.Name + "\x00" + string(normalized)
+	return call.Name + "\x00" + normalized
 }
 
 func parseReviewResponseWithIDBackfill(content string, kind SchemaKind, constraints ResponseConstraints) (*ReviewResponse, int, error) {

@@ -1552,6 +1552,20 @@ func TestClientReviewRecoversXMLToolCallsFromContent(t *testing.T) {
 	}
 }
 
+func TestMergeContentToolCallsPreservesExactNumbers(t *testing.T) {
+	calls := []ToolCall{
+		{ID: "fraction", Name: "search", Arguments: `{"query":"foo","max_results":5.0000000000000001}`},
+		{ID: "integer", Name: "search", Arguments: `{"query":"foo","max_results":5}`},
+		{ID: "duplicate", Name: "search", Arguments: `{"max_results":5, "query":"foo"}`},
+		{ID: "first", Name: "lookup", Arguments: `{"id":9007199254740992}`},
+		{ID: "second", Name: "lookup", Arguments: `{"id":9007199254740993}`},
+	}
+	got, _, _ := mergeContentToolCalls(calls, "")
+	if want := []ToolCall{calls[0], calls[1], calls[3], calls[4]}; !slices.Equal(got, want) {
+		t.Fatalf("merged calls = %v, want %v", got, want)
+	}
+}
+
 func TestClientReviewDeduplicatesXMLToolCalls(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		writeSSEChunk(t, w, map[string]any{
@@ -5582,7 +5596,9 @@ func TestParseXMLToolCallArgumentValueParsesNumbersBeforeBools(t *testing.T) {
 		{"1", 1},
 		{"0", 0},
 		{"-3", -3},
-		{"2.5", 2.5},
+		{"2.5", json.Number("2.5")},
+		{"5.0000000000000001", json.Number("5.0000000000000001")},
+		{"9223372036854775809", json.Number("9223372036854775809")},
 		{"true", true},
 		{"false", false},
 		{"True", "True"},
