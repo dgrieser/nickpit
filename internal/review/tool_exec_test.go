@@ -72,6 +72,28 @@ func TestFilterAgentToolCallsRejectsDuplicateParametersAfterRepair(t *testing.T)
 	}
 }
 
+func TestFilterAgentToolCallsRecoversObjectArguments(t *testing.T) {
+	definitions := []llm.ToolDefinition{{Name: "list_files"}, {Name: "search"}}
+	calls := []llm.ToolCall{
+		{ID: "root", Name: "list_files", Arguments: " null "},
+		{ID: "same", Name: "list_files", Arguments: "{}"},
+		{ID: "missing", Name: "search", Arguments: "null"},
+		{ID: "array", Name: "search", Arguments: `[{"query":"ignored"}]`},
+		{ID: "numbered", Name: "search", Arguments: `[1] {"query":"foo"}`},
+		{ID: "repaired", Name: "search", Arguments: `[2] {'query':'bar','max_results':5.0,}`},
+		{ID: "duplicate", Name: "search", Arguments: `[3] {"query":"a","query":"b"}`},
+	}
+	got, dropped := filterAgentToolCalls(calls, definitions)
+	want := []llm.ToolCall{
+		{ID: "root", Name: "list_files", Arguments: "{}"},
+		{ID: "numbered", Name: "search", Arguments: `{"query":"foo"}`},
+		{ID: "repaired", Name: "search", Arguments: `{"max_results":5,"query":"bar"}`},
+	}
+	if !reflect.DeepEqual(got, want) || dropped != len(calls)-len(want) {
+		t.Fatalf("got %+v, dropped %d, want %+v", got, dropped, want)
+	}
+}
+
 func TestFilterAgentToolCallsNormalizesIntegerParameters(t *testing.T) {
 	tools := []llm.ToolDefinition{{Name: "search"}, {Name: "list_files"}}
 	calls := []llm.ToolCall{

@@ -296,8 +296,20 @@ func DeduplicateCalls(calls []llm.ToolCall) []llm.ToolCall {
 // NormalizeCallArguments decodes a single JSON object without rounding numbers.
 // Keep the arguments in tool history consistent with the values used for execution.
 func NormalizeCallArguments(call *llm.ToolCall) (map[string]any, error) {
-	// Check for duplicate names before map decoding keeps only the last value.
+	entry, known := lookupEntry(call.Name)
 	raw := jsontext.Value(call.Arguments)
+	// Some models use null for a call without arguments. Only a tool
+	// with no required parameters can run with its defaults.
+	if known && raw.Kind() == 'n' && raw.IsValid() {
+		for _, param := range entry.Parameters {
+			if param.Required {
+				return nil, fmt.Errorf("missing required argument %q", param.Name)
+			}
+		}
+		call.Arguments = "{}"
+		return map[string]any{}, nil
+	}
+	// Check for duplicate names before map decoding keeps only the last value.
 	if raw.Kind() != '{' || !raw.IsValid() {
 		return nil, fmt.Errorf("expected a single JSON object with unique argument names")
 	}
@@ -309,7 +321,6 @@ func NormalizeCallArguments(call *llm.ToolCall) (map[string]any, error) {
 	}
 	// The typed tool decoder matches fields case-insensitively. Reject
 	// competing spellings before marshaling can change their order.
-	entry, _ := lookupEntry(call.Name)
 	for key, value := range args {
 		for _, param := range entry.Parameters {
 			if key == param.Name || !strings.EqualFold(key, param.Name) {

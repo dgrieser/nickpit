@@ -2,7 +2,6 @@ package review
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -688,6 +687,18 @@ func filterAgentToolCalls(toolCalls []llm.ToolCall, definitions []llm.ToolDefini
 	return valid, len(toolCalls) - len(valid)
 }
 
+// rawToolArguments lets lenient recovery skip unrelated arrays such as
+// "[1]" before an object. Preserve every member for duplicate validation.
+type rawToolArguments string
+
+func (a *rawToolArguments) UnmarshalJSON(data []byte) error {
+	if len(data) == 0 || (data[0] != '{' && string(data) != "null") {
+		return errors.New("expected a tool argument object")
+	}
+	*a = rawToolArguments(data)
+	return nil
+}
+
 func normalizeAgentToolCall(toolCall *llm.ToolCall, knownTools map[string]struct{}) bool {
 	if strings.TrimSpace(toolCall.ID) == "" || strings.TrimSpace(toolCall.Name) == "" {
 		return false
@@ -695,12 +706,10 @@ func normalizeAgentToolCall(toolCall *llm.ToolCall, knownTools map[string]struct
 	if _, ok := knownTools[toolCall.Name]; !ok {
 		return false
 	}
-	// Keep every member through syntax repair so the catalog can reject
-	// duplicates before any map-based normalization.
 	if strings.TrimSpace(toolCall.Arguments) == "" {
 		toolCall.Arguments = "{}"
 	} else {
-		var raw json.RawMessage
+		var raw rawToolArguments
 		if err := llm.LenientUnmarshal(toolCall.Arguments, &raw); err != nil {
 			return false
 		}

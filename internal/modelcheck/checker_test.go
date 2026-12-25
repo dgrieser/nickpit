@@ -693,7 +693,7 @@ func TestCheckerRequiresToolSequence(t *testing.T) {
 	}
 }
 
-func TestToolProbesNormalizeIntegerDepth(t *testing.T) {
+func TestToolProbesNormalizeArguments(t *testing.T) {
 	for _, probe := range []struct {
 		name  string
 		run   func(*Checker, context.Context, string) ProbeResult
@@ -702,6 +702,23 @@ func TestToolProbesNormalizeIntegerDepth(t *testing.T) {
 		{"tools", (*Checker).toolsProbe, finalSentinel},
 		{"tools with schema", (*Checker).toolsJSONSchemaProbe, validJSONProbeResponse},
 	} {
+		t.Run(probe.name+"/null lists root", func(t *testing.T) {
+			client := &scriptedClient{responses: []scriptedResponse{
+				{resp: &llm.ReviewResponse{ToolCalls: []llm.ToolCall{
+					{ID: "root", Name: "list_files", Arguments: " null "},
+					{ID: "same", Name: "list_files", Arguments: "{}"},
+				}}},
+				{resp: &llm.ReviewResponse{RawResponse: probe.final}},
+			}}
+			result := probe.run(New(client, config.Profile{Model: "model"}), t.Context(), "high")
+			if result.Status != StatusOK || len(client.reqs) != 2 {
+				t.Fatalf("probe = %+v, requests = %d", result, len(client.reqs))
+			}
+			messages := client.reqs[1].Messages
+			if len(messages) != 4 || len(messages[2].ToolCalls) != 1 || messages[2].ToolCalls[0].Arguments != "{}" || messages[3].ToolCallID != "root" {
+				t.Fatalf("expected one root listing with empty arguments, got %+v", messages)
+			}
+		})
 		t.Run(probe.name+"/equivalent calls", func(t *testing.T) {
 			client := &scriptedClient{responses: []scriptedResponse{
 				{resp: &llm.ReviewResponse{ToolCalls: []llm.ToolCall{
@@ -759,6 +776,8 @@ func TestToolProbesNormalizeIntegerDepth(t *testing.T) {
 			{`{"depth":2.0000000000000001}`, StatusFailed},
 			{`{"depth":9223372036854775808}`, StatusFailed},
 			{`{"depth":"2"}`, StatusFailed},
+			{`[1] {"depth":2}`, StatusFailed},
+			{`[{}]`, StatusFailed},
 			{`{"depth":2.0} {}`, StatusFailed},
 			{`{"path":"","PATH":"internal"}`, StatusFailed},
 			{`{"PATH":"internal","path":""}`, StatusFailed},
