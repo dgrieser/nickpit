@@ -1180,7 +1180,7 @@ func TestDispatcherShutdownReactionCleanupIsBounded(t *testing.T) {
 
 // All journal-less fallback cleanup shares one deadline. A large queue and a
 // stalled GitLab must not multiply the per-request timeout across batches.
-func TestDispatcherReleaseUnfinishedStopsAtDeadline(t *testing.T) {
+func TestDispatcherReleaseUnfinishedStopsOnCancellation(t *testing.T) {
 	fake := &fakeGitLab{
 		topics:             []string{"nickpit"},
 		state:              "opened",
@@ -1188,6 +1188,8 @@ func TestDispatcherReleaseUnfinishedStopsAtDeadline(t *testing.T) {
 		emojiWaitForCancel: true,
 	}
 	dispatcher, _, group := newWorkerEnv(t, fake, workerCfg())
+	defer dispatcher.jobCancel()
+	defer dispatcher.cleanupCancel()
 	for iid := 1; iid <= maxAckCleanupWorkers+1; iid++ {
 		event := commandEvent(iid, "sha-1", group, 0)
 		for note := 1; note <= maxAckCleanupWorkers; note++ {
@@ -1196,18 +1198,25 @@ func TestDispatcherReleaseUnfinishedStopsAtDeadline(t *testing.T) {
 		dispatcher.Enqueue(event)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	started := time.Now()
-	dispatcher.releaseUnfinished(ctx)
-	if elapsed := time.Since(started); elapsed > time.Second {
-		t.Fatalf("unfinished cleanup took %s, want shared deadline", elapsed)
+	done := make(chan struct{})
+	go func() {
+		dispatcher.releaseUnfinished(ctx)
+		close(done)
+	}()
+	// Cancel only once the first batch is in flight so connection setup
+	// cannot consume the entire cleanup budget on a busy test runner.
+	waitFor(t, 3*time.Second, func() bool { return fake.emojiArrived.Load() >= maxAckCleanupWorkers })
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("unfinished cleanup did not stop after cancellation")
 	}
 	if requests := fake.emojiArrived.Load(); requests != maxAckCleanupWorkers {
 		t.Fatalf("cleanup requests = %d, want only initial bounded batch", requests)
 	}
-	dispatcher.jobCancel()
-	dispatcher.cleanupCancel()
 }
 
 func TestStopAckCleanupCancelsBacklogAtDeadline(t *testing.T) {
