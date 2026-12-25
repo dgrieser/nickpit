@@ -25,9 +25,9 @@ import (
 func TestRunAgentDeduplicatesIntegerArgumentsBeforeBudget(t *testing.T) {
 	client := &scriptedLLM{results: []scriptedLLMResult{
 		{resp: &llm.ReviewResponse{ToolCalls: []llm.ToolCall{
-			{ID: "first", Name: "search", Arguments: `{"query":"foo","max_results":5.0}`},
-			{ID: "second", Name: "search", Arguments: `{"max_results":5,"query":"foo"}`},
-			{ID: "third", Name: "search", Arguments: `{"query":"foo","max_results":50e-1}`},
+			{ID: "first", Name: "search", Arguments: `{"query":"foo","max_results":5.0,"context_lines":-0}`},
+			{ID: "second", Name: "search", Arguments: `{"max_results":5,"query":"foo","context_lines":-0.0}`},
+			{ID: "third", Name: "search", Arguments: `{"query":"foo","max_results":50e-1,"context_lines":0}`},
 		}}},
 		{resp: nudgeReviewResponse("final", 1, nudgeFinding("A", 1))},
 	}}

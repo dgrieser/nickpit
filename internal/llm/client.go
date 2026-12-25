@@ -2483,6 +2483,8 @@ func parseXMLToolCallArguments(content string) map[string]any {
 	return args
 }
 
+var xmlDecimalPattern = regexp.MustCompile(`^([+-]?)([0-9]+(?:\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?$`)
+
 func parseXMLToolCallArgumentValue(value string) any {
 	value = strings.TrimSpace(html.UnescapeString(value))
 	// Numbers take precedence: ParseBool would otherwise turn "1"/"0" into
@@ -2491,10 +2493,17 @@ func parseXMLToolCallArgumentValue(value string) any {
 	if parsed, err := strconv.Atoi(value); err == nil {
 		return parsed
 	}
-	// Keep the decimal spelling for the same exact-number handling used
-	// for structured calls, including numbers outside the range of int.
-	if value != "" && (value[0] == '-' || value[0] >= '0' && value[0] <= '9') && json.Valid([]byte(value)) {
-		return json.Number(value)
+	// XML permits decimal spellings such as +05.0 and .5. Make them valid
+	// JSON numbers without rounding the digits through float64.
+	if parts := xmlDecimalPattern.FindStringSubmatch(value); parts != nil {
+		mantissa := strings.TrimLeft(parts[2], "0")
+		if mantissa == "" || mantissa[0] == '.' {
+			mantissa = "0" + mantissa
+		}
+		if parts[1] == "-" {
+			mantissa = "-" + mantissa
+		}
+		return json.Number(strings.TrimSuffix(mantissa, ".") + parts[3])
 	}
 	switch value {
 	case "true":

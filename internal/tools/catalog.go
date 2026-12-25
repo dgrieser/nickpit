@@ -269,8 +269,8 @@ func lookupEntry(name string) (catalogEntry, bool) {
 	return catalogEntry{}, false
 }
 
-// NormalizeIntegerArguments rewrites integral decimal and exponent forms
-// only for catalog integer parameters. Leave invalid values for the tool's
+// NormalizeIntegerArguments canonicalizes exact integers, including negative
+// zero, for catalog integer parameters. Leave invalid values for the tool's
 // typed decoder so the caller receives its usual schema feedback.
 func NormalizeIntegerArguments(name string, args map[string]any) {
 	entry, _ := lookupEntry(name)
@@ -279,7 +279,7 @@ func NormalizeIntegerArguments(name string, args map[string]any) {
 			continue
 		}
 		number, ok := args[param.Name].(json.Number)
-		if !ok || !strings.ContainsAny(number.String(), ".eE") {
+		if !ok || (number != "-0" && !strings.ContainsAny(number.String(), ".eE")) {
 			continue
 		}
 		// A float64 would round 5.0000000000000001 to 5.
