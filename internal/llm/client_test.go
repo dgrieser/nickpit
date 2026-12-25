@@ -853,6 +853,7 @@ func TestClientReviewRetriesPromptTooLong400OnceWithTrimmedPayload(t *testing.T)
 		`{"message":"Bad Request","error":{"message":"Your prompt is too long."}}`,
 		`{"error":{"code":"context_length_exceeded","message":"Bad request"}}`,
 		`{"code":"context_length_exceeded","message":"Bad request"}`,
+		`{"detail":[{"msg":"prompt too long","input":"private"}]}`,
 	} {
 		t.Run(body, func(t *testing.T) {
 			testPromptTooLongRetry(t, body)
@@ -4359,10 +4360,35 @@ func TestClientReviewKeepsCompletedStreamOnReadError(t *testing.T) {
 	}
 }
 
+func TestClientReviewPreservesIndentedStreamEvents(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, `data: {"choices":[{"delta":{"content":"first"}}]}
+
+  data: {"choices":[{"delta":{"content":" middle"}}]}
+
+data: {"choices":[{"delta":{"content":" last"},"finish_reason":"stop"}]}
+
+	data: [DONE]
+
+`)
+	}))
+	defer server.Close()
+	client := NewOpenAIClient(server.URL, "token", "model")
+	resp, err := client.Review(t.Context(), &ReviewRequest{UserContent: "user", SchemaKind: SchemaKindText})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.RawResponse != "first middle last" {
+		t.Fatalf("streamed response = %q", resp.RawResponse)
+	}
+}
+
 func TestClientReviewStreamFailureRecovery(t *testing.T) {
 	const partial = `data: {"choices":[{"delta":{"content":"unfin`
 	const peerError = "stream error: stream ID 57; INTERNAL_ERROR; received from peer"
 	peerEvent := sseChunk(t, map[string]any{"error": map[string]string{"message": peerError}})
+	peerArray := sseChunk(t, map[string]any{"error": map[string]any{"message": []string{"private provider text", peerError}}})
 	reasoning := "data: " + `{"choices":[{"delta":{"reasoning":"thinking"}}]}` + "\n\n"
 	content := "data: " + `{"choices":[{"delta":{"content":"partial"}}]}` + "\n\n"
 	for _, tt := range []struct {
@@ -4376,6 +4402,7 @@ func TestClientReviewStreamFailureRecovery(t *testing.T) {
 		{"peer reset mid-line", reasoning + partial, errors.New(peerError), "high,medium"},
 		{"reported peer reset during reasoning", reasoning + peerEvent, io.EOF, "high,medium"},
 		{"reported peer reset during output", content + peerEvent, io.EOF, "high,high"},
+		{"peer reset in message array", content + peerArray, io.EOF, "high,high"},
 		{"malformed complete event", partial + "\n\n", io.EOF, "high"},
 		{"malformed event before truncation", partial + "\n\n" + partial, io.ErrUnexpectedEOF, "high"},
 		{"other provider error", "data: " + `{"error":{"message":"private provider text"}}` + "\n\n", io.EOF, "high"},
