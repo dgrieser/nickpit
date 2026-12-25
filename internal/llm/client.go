@@ -2480,15 +2480,14 @@ func parseXMLToolCalls(content string, tools []ToolDefinition) ([]ToolCall, stri
 	}
 	calls := make([]ToolCall, 0, len(matches))
 	for _, match := range matches {
-		args := parseXMLToolCallArguments(match[2], schemas[match[1]])
-		arguments, err := json.Marshal(args)
+		arguments, err := parseXMLToolCallArguments(match[2], schemas[match[1]])
 		if err != nil {
 			continue
 		}
 		calls = append(calls, ToolCall{
 			ID:        fmt.Sprintf("xml_tool_call_%d", len(calls)+1),
 			Name:      match[1],
-			Arguments: string(arguments),
+			Arguments: arguments,
 		})
 	}
 
@@ -2496,12 +2495,22 @@ func parseXMLToolCalls(content string, tools []ToolDefinition) ([]ToolCall, stri
 	return calls, cleaned
 }
 
-func parseXMLToolCallArguments(content string, schema xmlToolSchema) map[string]any {
+func parseXMLToolCallArguments(content string, schema xmlToolSchema) (string, error) {
 	re := regexp.MustCompile(`(?s)<arg_key>\s*(.*?)\s*</arg_key>\s*<arg_value>\s*(.*?)\s*</arg_value>`)
 	matches := re.FindAllStringSubmatch(content, -1)
-	args := make(map[string]any, len(matches))
 	for _, match := range matches {
-		key := strings.TrimSpace(html.UnescapeString(match[1]))
+		match[1] = strings.TrimSpace(html.UnescapeString(match[1]))
+	}
+	// Keep deterministic key order without overwriting duplicate arguments.
+	// The catalog rejects them just as it does for structured tool calls.
+	slices.SortStableFunc(matches, func(a, b []string) int { return strings.Compare(a[1], b[1]) })
+	var args bytes.Buffer
+	enc := jsontext.NewEncoder(&args, jsontext.AllowDuplicateNames(true), jsontext.EscapeForHTML(true), jsontext.EscapeForJS(true))
+	if err := enc.WriteToken(jsontext.BeginObject); err != nil {
+		return "", err
+	}
+	for _, match := range matches {
+		key := match[1]
 		if key == "" {
 			continue
 		}
@@ -2509,13 +2518,25 @@ func parseXMLToolCallArguments(content string, schema xmlToolSchema) map[string]
 		kind := schema.argumentType(key)
 		// A search for "1_000" needs the literal text. Only interpret digit
 		// separators when the tool declares a numeric parameter.
-		if kind == "string" || (strings.Contains(value, "_") && kind != "integer" && kind != "number") {
-			args[key] = value
-		} else {
-			args[key] = parseXMLToolCallArgumentValue(value)
+		var arg any = value
+		if kind != "string" && (!strings.Contains(value, "_") || kind == "integer" || kind == "number") {
+			arg = parseXMLToolCallArgumentValue(value)
+		}
+		raw, err := json.Marshal(arg)
+		if err != nil {
+			return "", err
+		}
+		if err := enc.WriteToken(jsontext.String(key)); err != nil {
+			return "", err
+		}
+		if err := enc.WriteValue(raw); err != nil {
+			return "", err
 		}
 	}
-	return args
+	if err := enc.WriteToken(jsontext.EndObject); err != nil {
+		return "", err
+	}
+	return strings.TrimSuffix(args.String(), "\n"), nil
 }
 
 var xmlDecimalPattern = regexp.MustCompile(`^([+-]?)([0-9]+(?:\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?$`)

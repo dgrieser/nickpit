@@ -1581,6 +1581,24 @@ func TestParseXMLToolCallsSearchArguments(t *testing.T) {
 	}
 }
 
+func TestMergeContentToolCallsPreservesDuplicateXMLArgumentsForValidation(t *testing.T) {
+	tools := []ToolDefinition{{
+		Name:       "search",
+		Parameters: json.RawMessage(`{"properties":{"query":{"type":"string"}}}`),
+	}}
+	for _, key := range []string{"query", "  qu&#101;ry "} {
+		content := `<tool_call>search
+			<arg_key>query</arg_key><arg_value>foo</arg_value>
+			<arg_key>` + key + `</arg_key><arg_value>001</arg_value>
+		</tool_call>`
+		valid := ToolCall{ID: "valid", Name: "search", Arguments: `{"query":"001"}`}
+		calls, cleaned, recovered := mergeContentToolCalls([]ToolCall{valid}, content, tools)
+		if len(calls) != 2 || calls[0] != valid || calls[1].Arguments != `{"query":"foo","query":"001"}` || cleaned != "" || recovered != 1 {
+			t.Errorf("key %q: calls = %+v, content = %q, recovered = %d", key, calls, cleaned, recovered)
+		}
+	}
+}
+
 func TestParseXMLToolCallsUsesParameterTypes(t *testing.T) {
 	tools := []ToolDefinition{{
 		Name:       "custom",

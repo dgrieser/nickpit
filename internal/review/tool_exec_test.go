@@ -60,12 +60,13 @@ func TestFilterAgentToolCallsKeepsDistinctCalls(t *testing.T) {
 func TestFilterAgentToolCallsRejectsDuplicateParametersAfterRepair(t *testing.T) {
 	calls := []llm.ToolCall{
 		{ID: "duplicate", Name: "list_files", Arguments: `{"depth":"bad","depth":2}`},
+		{ID: "xml_tool_call_1", Name: "search", Arguments: `{"query":"foo","query":"001"}`},
 		{ID: "case", Name: "list_files", Arguments: `{"path":"","PATH":"internal"}`},
 		{ID: "trailing", Name: "list_files", Arguments: `{"depth":"bad","depth":2,}`},
 		{ID: "quotes", Name: "list_files", Arguments: `{'depth':1,'depth':3}`},
 		{ID: "repaired", Name: "list_files", Arguments: `{'depth':2.0,}`},
 	}
-	got, dropped := filterAgentToolCalls(calls, []llm.ToolDefinition{{Name: "list_files"}})
+	got, dropped := filterAgentToolCalls(calls, []llm.ToolDefinition{{Name: "list_files"}, {Name: "search"}})
 	if len(got) != 1 || got[0].ID != "repaired" || got[0].Arguments != `{"depth":2}` || dropped != len(calls)-1 {
 		t.Fatalf("got %v, dropped %d", got, dropped)
 	}
