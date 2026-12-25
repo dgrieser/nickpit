@@ -851,6 +851,7 @@ func TestClientReviewRetriesPromptTooLong400OnceWithTrimmedPayload(t *testing.T)
 		"Your prompt is too long. Please reduce the length and try again.",
 		`{"error":"Bad Request","message":"Your prompt is too long."}`,
 		`{"message":"Bad Request","error":{"message":"Your prompt is too long."}}`,
+		`{"error":{"code":"context_length_exceeded","message":"Bad request"}}`,
 	} {
 		t.Run(body, func(t *testing.T) {
 			testPromptTooLongRetry(t, body)
@@ -4017,6 +4018,16 @@ func TestClientReviewContinuesAfterRejectedLowerReasoningEffort(t *testing.T) {
 }
 
 func TestClientReviewContinuesAfterRejectedOriginalReasoningEffort(t *testing.T) {
+	t.Run("message", func(t *testing.T) {
+		testRejectedOriginalEffort(t, http.StatusBadRequest, `{"error":{"message":"reasoning_effort value is invalid"}}`)
+	})
+	t.Run("validation location", func(t *testing.T) {
+		testRejectedOriginalEffort(t, http.StatusUnprocessableEntity, `{"detail":[{"loc":["body","reasoning_effort"],"msg":"invalid value","input":"private"}]}`)
+	})
+}
+
+func testRejectedOriginalEffort(t *testing.T, status int, body string) {
+	t.Helper()
 	var efforts []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var payload map[string]any
@@ -4027,8 +4038,8 @@ func TestClientReviewContinuesAfterRejectedOriginalReasoningEffort(t *testing.T)
 		efforts = append(efforts, effort)
 		switch effort {
 		case "high":
-			w.WriteHeader(http.StatusBadRequest)
-			if _, err := w.Write([]byte(`{"error":{"message":"reasoning_effort value is invalid"}}`)); err != nil {
+			w.WriteHeader(status)
+			if _, err := io.WriteString(w, body); err != nil {
 				t.Fatalf("write error: %v", err)
 			}
 		case "low":
@@ -4302,6 +4313,27 @@ func TestClientReviewRetriesRetryableStatus(t *testing.T) {
 	}
 	if resp.TokensUsed.TotalTokens != 6 {
 		t.Fatalf("total tokens = %d", resp.TokensUsed.TotalTokens)
+	}
+}
+
+func TestClientReviewKeepsCompletedStreamOnReadError(t *testing.T) {
+	client := NewOpenAIClient("http://example.test", "token", "model")
+	client.retrier.InitialBackoff = time.Millisecond
+	attempts := 0
+	client.transport.base = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		attempts++
+		_ = req.Body.Close()
+		body := iotest.DataErrReader(&errorAfterReader{
+			reader: bytes.NewReader([]byte(validReviewStream(t))), err: io.ErrUnexpectedEOF,
+		})
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(body), Request: req}, nil
+	})
+	resp, err := client.Review(t.Context(), &ReviewRequest{UserContent: "user"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if attempts != 1 || resp.TokensUsed.TotalTokens != 6 {
+		t.Fatalf("got %d attempts and %d tokens, want one attempt and six tokens", attempts, resp.TokensUsed.TotalTokens)
 	}
 }
 
