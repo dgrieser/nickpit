@@ -274,17 +274,21 @@ func lookupEntry(name string) (catalogEntry, bool) {
 // typed decoder so the caller receives its usual schema feedback.
 func NormalizeIntegerArguments(name string, args map[string]any) {
 	entry, _ := lookupEntry(name)
-	for _, param := range entry.Parameters {
-		if param.Type != "integer" {
-			continue
-		}
-		number, ok := args[param.Name].(json.Number)
+	for key, arg := range args {
+		number, ok := arg.(json.Number)
 		if !ok || (number != "-0" && !strings.ContainsAny(number.String(), ".eE")) {
 			continue
 		}
-		// A float64 would round 5.0000000000000001 to 5.
-		if value, ok := new(big.Rat).SetString(number.String()); ok && value.IsInt() && value.Num().IsInt64() {
-			args[param.Name] = value.Num().Int64()
+		for _, param := range entry.Parameters {
+			// Match encoding/json's case-insensitive struct field lookup.
+			if param.Type != "integer" || !strings.EqualFold(key, param.Name) {
+				continue
+			}
+			// A float64 would round 5.0000000000000001 to 5.
+			if value, ok := new(big.Rat).SetString(number.String()); ok && value.IsInt() && value.Num().IsInt64() {
+				args[key] = value.Num().Int64()
+			}
+			break
 		}
 	}
 }

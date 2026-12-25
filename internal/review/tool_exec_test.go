@@ -89,6 +89,28 @@ func TestFilterAgentToolCallsNormalizesIntegerParameters(t *testing.T) {
 	}
 }
 
+func TestSearchIntegerArgumentsMatchDecoderCaseFolding(t *testing.T) {
+	calls := []llm.ToolCall{
+		{ID: "a", Name: "search", Arguments: `{"query":"foo","MAX_RESULTS":5.0,"Context_Lines":-0.0,"ID":9007199254740993,"Weight":1.20}`},
+		{ID: "b", Name: "search", Arguments: `{"query":"foo","Max_Results":5.0000000000000001}`},
+	}
+	got, dropped := filterAgentToolCalls(calls, []llm.ToolDefinition{{Name: "search"}})
+	if len(got) != 2 || dropped != 0 {
+		t.Fatalf("got %v, dropped %d", got, dropped)
+	}
+	var args searchToolArgs
+	if err := parseToolArguments("search", got[0].Arguments, &args); err != nil {
+		t.Fatal(err)
+	}
+	if args.MaxResults != 5 || args.ContextLines == nil || *args.ContextLines != 0 ||
+		!strings.Contains(got[0].Arguments, `"ID":9007199254740993`) || !strings.Contains(got[0].Arguments, `"Weight":1.20`) {
+		t.Fatalf("unexpected normalized arguments: %s", got[0].Arguments)
+	}
+	if err := parseToolArguments("search", got[1].Arguments, &args); err == nil {
+		t.Fatalf("fractional max_results accepted: %s", got[1].Arguments)
+	}
+}
+
 func writeRepoFile(t *testing.T, root, rel, content string) {
 	t.Helper()
 	path := filepath.Join(root, rel)
