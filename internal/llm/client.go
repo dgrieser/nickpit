@@ -1366,7 +1366,7 @@ func (c *OpenAIClient) reviewOnce(ctx context.Context, req *ReviewRequest, progr
 		}
 	}
 
-	toolCalls, content, recoveredXMLToolCalls := mergeContentToolCalls(streamed.toolCalls, streamed.content)
+	toolCalls, content, recoveredXMLToolCalls := mergeContentToolCalls(streamed.toolCalls, streamed.content, req.Tools)
 	if recoveredXMLToolCalls > 0 {
 		c.logf(ctx, "Recovered XML-style tool calls: recovered=%d total_tool_calls=%d", recoveredXMLToolCalls, len(toolCalls))
 	}
@@ -2409,8 +2409,8 @@ func rawModelResponseForLog(streamed *streamedResponse) any {
 	}
 }
 
-func mergeContentToolCalls(structured []ToolCall, content string) ([]ToolCall, string, int) {
-	xmlCalls, cleanedContent := parseXMLToolCalls(content)
+func mergeContentToolCalls(structured []ToolCall, content string, tools []ToolDefinition) ([]ToolCall, string, int) {
+	xmlCalls, cleanedContent := parseXMLToolCalls(content, tools)
 	if len(structured) == 0 && len(xmlCalls) == 0 {
 		return nil, content, 0
 	}
@@ -2445,16 +2445,42 @@ func mergeContentToolCalls(structured []ToolCall, content string) ([]ToolCall, s
 	return merged, cleanedContent, recoveredXMLToolCalls
 }
 
-func parseXMLToolCalls(content string) ([]ToolCall, string) {
+type xmlToolSchema struct {
+	Properties map[string]struct {
+		Type string `json:"type"`
+	} `json:"properties"`
+}
+
+func (s xmlToolSchema) argumentType(key string) string {
+	if property, ok := s.Properties[key]; ok {
+		return property.Type
+	}
+	// Match the case-insensitive lookup used by the typed tool decoder.
+	for name, property := range s.Properties {
+		if strings.EqualFold(name, key) {
+			return property.Type
+		}
+	}
+	return ""
+}
+
+func parseXMLToolCalls(content string, tools []ToolDefinition) ([]ToolCall, string) {
 	re := regexp.MustCompile(`(?s)<tool_call>\s*([A-Za-z_][A-Za-z0-9_]*)\s*(.*?)</tool_call>`)
 	matches := re.FindAllStringSubmatch(content, -1)
 	if len(matches) == 0 {
 		return nil, content
 	}
 
+	schemas := make(map[string]xmlToolSchema, len(tools))
+	for _, tool := range tools {
+		var schema xmlToolSchema
+		if json.Unmarshal(tool.Parameters, &schema) == nil {
+			schemas[tool.Name] = schema
+		}
+	}
 	calls := make([]ToolCall, 0, len(matches))
 	for _, match := range matches {
-		args := parseXMLToolCallArguments(match[2])
+		args := parseXMLToolCallArguments(match[2], schemas[match[1]])
 		arguments, err := json.Marshal(args)
 		if err != nil {
 			continue
@@ -2470,7 +2496,7 @@ func parseXMLToolCalls(content string) ([]ToolCall, string) {
 	return calls, cleaned
 }
 
-func parseXMLToolCallArguments(content string) map[string]any {
+func parseXMLToolCallArguments(content string, schema xmlToolSchema) map[string]any {
 	re := regexp.MustCompile(`(?s)<arg_key>\s*(.*?)\s*</arg_key>\s*<arg_value>\s*(.*?)\s*</arg_value>`)
 	matches := re.FindAllStringSubmatch(content, -1)
 	args := make(map[string]any, len(matches))
@@ -2479,7 +2505,15 @@ func parseXMLToolCallArguments(content string) map[string]any {
 		if key == "" {
 			continue
 		}
-		args[key] = parseXMLToolCallArgumentValue(match[2])
+		value := strings.TrimSpace(html.UnescapeString(match[2]))
+		kind := schema.argumentType(key)
+		// A search for "1_000" needs the literal text. Only interpret digit
+		// separators when the tool declares a numeric parameter.
+		if kind == "string" || (strings.Contains(value, "_") && kind != "integer" && kind != "number") {
+			args[key] = value
+		} else {
+			args[key] = parseXMLToolCallArgumentValue(value)
+		}
 	}
 	return args
 }
@@ -2487,16 +2521,16 @@ func parseXMLToolCallArguments(content string) map[string]any {
 var xmlDecimalPattern = regexp.MustCompile(`^([+-]?)([0-9]+(?:\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?$`)
 
 func parseXMLToolCallArgumentValue(value string) any {
-	value = strings.TrimSpace(html.UnescapeString(value))
 	// Numbers take precedence: ParseBool would otherwise turn "1"/"0" into
 	// booleans and corrupt numeric arguments. Booleans are recognized only for
 	// the literal JSON spellings, not ParseBool's "t"/"T"/"TRUE" variants.
 	if parsed, err := strconv.Atoi(value); err == nil {
 		return parsed
 	}
-	// XML permits decimal spellings such as +05.0 and .5. Make them valid
-	// JSON numbers without rounding the digits through float64.
-	if parts := xmlDecimalPattern.FindStringSubmatch(value); parts != nil {
+	// ParseFloat checks separator placement and range. Build the JSON
+	// number from the original digits to avoid rounding large identifiers.
+	_, numberErr := strconv.ParseFloat(value, 64)
+	if parts := xmlDecimalPattern.FindStringSubmatch(strings.ReplaceAll(value, "_", "")); numberErr == nil && parts != nil {
 		mantissa := strings.TrimLeft(parts[2], "0")
 		if mantissa == "" || mantissa[0] == '.' {
 			mantissa = "0" + mantissa

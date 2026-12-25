@@ -1560,18 +1560,51 @@ func TestClientReviewRecoversXMLToolCallsFromContent(t *testing.T) {
 	}
 }
 
+func TestParseXMLToolCallsSearchArguments(t *testing.T) {
+	tools := []ToolDefinition{{
+		Name:       "search",
+		Parameters: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"},"max_results":{"type":"integer"}}}`),
+	}}
+	for _, query := range []string{"1e309", "1_000", "001", "true"} {
+		content := `<tool_call>search
+			<arg_key>query</arg_key><arg_value>` + query + `</arg_value>
+			<arg_key>max_results</arg_key><arg_value>1_000</arg_value>
+		</tool_call>`
+		calls, _, _ := mergeContentToolCalls(nil, content, tools)
+		if len(calls) != 1 || calls[0].Arguments != `{"max_results":1000,"query":"`+query+`"}` {
+			t.Errorf("query %q: unexpected search calls: %+v", query, calls)
+		}
+	}
+}
+
+func TestParseXMLToolCallsUsesParameterTypes(t *testing.T) {
+	tools := []ToolDefinition{{
+		Name:       "custom",
+		Parameters: json.RawMessage(`{"properties":{"label":{"type":"string"},"score":{"type":"number"}}}`),
+	}}
+	content := `<tool_call>custom
+		<arg_key>Label</arg_key><arg_value> &#48;01 </arg_value>
+		<arg_key>SCORE</arg_key><arg_value>9_007_199_254_740_993.5</arg_value>
+		<arg_key>unknown</arg_key><arg_value>1_000</arg_value>
+	</tool_call>`
+	calls, _ := parseXMLToolCalls(content, tools)
+	if len(calls) != 1 || calls[0].Arguments != `{"Label":"001","SCORE":9007199254740993.5,"unknown":"1_000"}` {
+		t.Fatalf("unexpected tool calls: %+v", calls)
+	}
+}
+
 func TestMergeContentToolCallsPrefersUsableID(t *testing.T) {
 	const content = `answer<tool_call>search<arg_key>query</arg_key><arg_value>foo</arg_value></tool_call>`
 	for _, id := range []string{"", "  "} {
 		invalid := ToolCall{ID: id, Name: "search", Arguments: `{'query':'foo',}`}
-		got, cleaned, recovered := mergeContentToolCalls([]ToolCall{invalid}, content)
+		got, cleaned, recovered := mergeContentToolCalls([]ToolCall{invalid}, content, nil)
 		want := ToolCall{ID: "xml_tool_call_1", Name: "search", Arguments: `{"query":"foo"}`}
 		if !slices.Equal(got, []ToolCall{want}) || cleaned != "answer" || recovered != 1 {
 			t.Errorf("id %q: calls = %v, content = %q, recovered = %d", id, got, cleaned, recovered)
 		}
 
 		valid := ToolCall{ID: "structured", Name: "search", Arguments: `{"query":"foo"}`}
-		got, _, recovered = mergeContentToolCalls([]ToolCall{invalid, valid, invalid}, content)
+		got, _, recovered = mergeContentToolCalls([]ToolCall{invalid, valid, invalid}, content, nil)
 		if !slices.Equal(got, []ToolCall{valid}) || recovered != 0 {
 			t.Errorf("id %q: calls = %v, recovered = %d, want valid structured call only", id, got, recovered)
 		}
@@ -1583,7 +1616,7 @@ func TestMergeContentToolCallsKeepsMalformedArgumentsForValidation(t *testing.T)
 	for _, args := range []string{`{"depth":2,}`, `{'depth':2}`, `{"depth":2} {}`, `{"depth":"bad","depth":2}`} {
 		invalid := ToolCall{ID: "invalid", Name: "list_files", Arguments: args}
 		for _, calls := range [][]ToolCall{{valid, invalid}, {invalid, valid}} {
-			got, _, _ := mergeContentToolCalls(calls, "")
+			got, _, _ := mergeContentToolCalls(calls, "", nil)
 			if !slices.Equal(got, calls) {
 				t.Errorf("merged calls = %v, want %v", got, calls)
 			}
@@ -1599,7 +1632,7 @@ func TestMergeContentToolCallsPreservesExactNumbers(t *testing.T) {
 		{ID: "first", Name: "lookup", Arguments: `{"id":9007199254740992}`},
 		{ID: "second", Name: "lookup", Arguments: `{"id":9007199254740993}`},
 	}
-	got, _, _ := mergeContentToolCalls(calls, "")
+	got, _, _ := mergeContentToolCalls(calls, "", nil)
 	if want := []ToolCall{calls[0], calls[1], calls[3], calls[4]}; !slices.Equal(got, want) {
 		t.Fatalf("merged calls = %v, want %v", got, want)
 	}
@@ -5719,6 +5752,12 @@ func TestParseXMLToolCallArgumentValueParsesNumbersBeforeBools(t *testing.T) {
 		{"+009223372036854775809", json.Number("9223372036854775809")},
 		{"5.0000000000000001", json.Number("5.0000000000000001")},
 		{"9223372036854775809", json.Number("9223372036854775809")},
+		{"9_007_199_254_740_993", json.Number("9007199254740993")},
+		{"+01_000.0_5e-1_0", json.Number("1000.05e-10")},
+		{"1__000", "1__000"},
+		{"1_.0", "1_.0"},
+		{"1e309", "1e309"},
+		{"-1_0e308", "-1_0e308"},
 		{"+-5.0", "+-5.0"},
 		{".", "."},
 		{"1e", "1e"},
