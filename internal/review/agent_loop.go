@@ -666,32 +666,24 @@ func invalidToolCallFeedback(toolCalls []llm.ToolCall) string {
 	)
 }
 
-func filterAgentToolCalls(toolCalls []llm.ToolCall, tools []llm.ToolDefinition) ([]llm.ToolCall, int) {
+func filterAgentToolCalls(toolCalls []llm.ToolCall, definitions []llm.ToolDefinition) ([]llm.ToolCall, int) {
 	if len(toolCalls) == 0 {
 		return nil, 0
 	}
-	knownTools := make(map[string]struct{}, len(tools))
-	for _, tool := range tools {
+	knownTools := make(map[string]struct{}, len(definitions))
+	for _, tool := range definitions {
 		if tool.Name != "" {
 			knownTools[tool.Name] = struct{}{}
 		}
 	}
 	valid := make([]llm.ToolCall, 0, len(toolCalls))
-	// Only the tool catalog can tell which numbers are integer arguments.
-	// Deduplicate after that normalization and before charging the budget.
-	type callKey struct{ name, arguments string }
-	seen := make(map[callKey]struct{}, len(toolCalls))
 	for _, toolCall := range toolCalls {
-		if !normalizeAgentToolCall(&toolCall, knownTools) {
-			continue
+		if normalizeAgentToolCall(&toolCall, knownTools) {
+			valid = append(valid, toolCall)
 		}
-		key := callKey{toolCall.Name, toolCall.Arguments}
-		if _, ok := seen[key]; ok {
-			continue
-		}
-		seen[key] = struct{}{}
-		valid = append(valid, toolCall)
 	}
+	// Deduplicate after integer normalization and before charging the budget.
+	valid = tools.DeduplicateCalls(valid)
 	return valid, len(toolCalls) - len(valid)
 }
 

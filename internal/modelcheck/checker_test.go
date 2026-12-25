@@ -702,6 +702,40 @@ func TestToolProbesNormalizeIntegerDepth(t *testing.T) {
 		{"tools", (*Checker).toolsProbe, finalSentinel},
 		{"tools with schema", (*Checker).toolsJSONSchemaProbe, validJSONProbeResponse},
 	} {
+		t.Run(probe.name+"/equivalent calls", func(t *testing.T) {
+			client := &scriptedClient{responses: []scriptedResponse{
+				{resp: &llm.ReviewResponse{ToolCalls: []llm.ToolCall{
+					{ID: "first", Name: "list_files", Arguments: `{"depth":2.0}`},
+					{ID: "second", Name: "list_files", Arguments: `{"depth":2}`},
+					{ID: "third", Name: "list_files", Arguments: `{"depth":20e-1}`},
+				}}},
+				{resp: &llm.ReviewResponse{RawResponse: probe.final}},
+			}}
+			result := probe.run(New(client, config.Profile{Model: "model"}), t.Context(), "high")
+			if result.Status != StatusOK || len(client.reqs) != 2 {
+				t.Fatalf("probe = %+v, requests = %d", result, len(client.reqs))
+			}
+			messages := client.reqs[1].Messages
+			if len(messages) != 4 || len(messages[2].ToolCalls) != 1 || messages[3].Role != "tool" || messages[3].ToolCallID != "first" {
+				t.Fatalf("expected one assistant call and matching tool result, got %+v", messages)
+			}
+			if call := messages[2].ToolCalls[0]; call.ID != "first" || call.Arguments != `{"depth":2}` {
+				t.Fatalf("expected first normalized call, got %+v", call)
+			}
+		})
+		t.Run(probe.name+"/different calls", func(t *testing.T) {
+			client := &scriptedClient{responses: []scriptedResponse{
+				{resp: &llm.ReviewResponse{ToolCalls: []llm.ToolCall{
+					{ID: "first", Name: "list_files", Arguments: `{"depth":2.0}`},
+					{ID: "second", Name: "list_files", Arguments: `{"depth":3}`},
+				}}},
+				{resp: &llm.ReviewResponse{RawResponse: probe.final}},
+			}}
+			result := probe.run(New(client, config.Profile{Model: "model"}), t.Context(), "high")
+			if result.Status != StatusFailed || result.Error != "list_files called more than once" {
+				t.Fatalf("expected distinct requests to fail the probe, got %+v", result)
+			}
+		})
 		for _, tc := range []struct {
 			args string
 			want Status

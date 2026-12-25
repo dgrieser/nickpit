@@ -269,6 +269,26 @@ func lookupEntry(name string) (catalogEntry, bool) {
 	return catalogEntry{}, false
 }
 
+// DeduplicateCalls compacts one batch of normalized calls in place, keeping
+// the first ID for each distinct tool and argument pair.
+func DeduplicateCalls(calls []llm.ToolCall) []llm.ToolCall {
+	if len(calls) < 2 {
+		return calls
+	}
+	type callKey struct{ name, arguments string }
+	seen := make(map[callKey]struct{}, len(calls))
+	unique := calls[:0]
+	for _, call := range calls {
+		key := callKey{call.Name, call.Arguments}
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		unique = append(unique, call)
+	}
+	return unique
+}
+
 // NormalizeCallArguments decodes a single JSON object without rounding numbers.
 // Keep the arguments in tool history consistent with the values used for execution.
 func NormalizeCallArguments(call *llm.ToolCall) (map[string]any, error) {
