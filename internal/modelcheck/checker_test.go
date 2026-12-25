@@ -693,6 +693,47 @@ func TestCheckerRequiresToolSequence(t *testing.T) {
 	}
 }
 
+func TestToolProbesNormalizeIntegerDepth(t *testing.T) {
+	for _, probe := range []struct {
+		name  string
+		run   func(*Checker, context.Context, string) ProbeResult
+		final string
+	}{
+		{"tools", (*Checker).toolsProbe, finalSentinel},
+		{"tools with schema", (*Checker).toolsJSONSchemaProbe, validJSONProbeResponse},
+	} {
+		for _, tc := range []struct {
+			args string
+			want Status
+		}{
+			{`{"depth":2.0}`, StatusOK},
+			{`{"DEPTH":20e-1}`, StatusOK},
+			{`{"depth":2.0000000000000001}`, StatusFailed},
+			{`{"depth":9223372036854775808}`, StatusFailed},
+			{`{"depth":"2"}`, StatusFailed},
+			{`{"depth":2.0} {}`, StatusFailed},
+		} {
+			t.Run(probe.name+"/"+tc.args, func(t *testing.T) {
+				client := &scriptedClient{responses: []scriptedResponse{
+					{resp: &llm.ReviewResponse{ToolCalls: []llm.ToolCall{{ID: "call_list", Name: "list_files", Arguments: tc.args}}}},
+					{resp: &llm.ReviewResponse{RawResponse: probe.final}},
+				}}
+				result := probe.run(New(client, config.Profile{Model: "model"}), t.Context(), "high")
+				if result.Status != tc.want {
+					t.Fatalf("status = %v, want %v (error = %q)", result.Status, tc.want, result.Error)
+				}
+				if tc.want == StatusOK {
+					messages := client.reqs[1].Messages
+					calls := messages[len(messages)-2].ToolCalls
+					if len(calls) != 1 || !strings.EqualFold(calls[0].Arguments, `{"depth":2}`) {
+						t.Fatalf("expected integer depth in tool history, got %+v", calls)
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestToolDefinitionsCanSelectListFilesOnly(t *testing.T) {
 	definitions, err := toolcatalog.Definitions("list_files")
 	if err != nil {

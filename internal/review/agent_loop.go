@@ -2,7 +2,6 @@ package review
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -707,18 +706,11 @@ func normalizeAgentToolCall(toolCall *llm.ToolCall, knownTools map[string]struct
 	if !ok {
 		return false
 	}
-	dec := json.NewDecoder(strings.NewReader(normalized))
-	dec.UseNumber()
-	var args map[string]any
-	if err := dec.Decode(&args); err != nil {
-		return false
-	}
-	tools.NormalizeIntegerArguments(toolCall.Name, args)
-	encoded, err := json.Marshal(args)
+	toolCall.Arguments = normalized
+	args, err := tools.NormalizeCallArguments(toolCall)
 	if err != nil {
 		return false
 	}
-	toolCall.Arguments = string(encoded)
 	switch toolCall.Name {
 	case "inspect_file":
 		return nonEmptyStringArg(args, "path")

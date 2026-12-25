@@ -577,7 +577,8 @@ func (c *Checker) toolsProbe(ctx context.Context, effort string) ProbeResult {
 			return probe
 		}
 		messages = append(messages, llm.Message{Role: "assistant", ToolCalls: resp.ToolCalls})
-		for _, call := range resp.ToolCalls {
+		for i := range resp.ToolCalls {
+			call := &resp.ToolCalls[i]
 			content, err := executeToolCall(ctx, engine, call, allowedTools, &listed)
 			if err != nil {
 				c.logProgressFor(c.probeInfo(probe.Name, probe.ReasoningEffort), logging.StageTool, logging.StateError, fmt.Sprintf("%s error=%q", call.Name, err.Error()))
@@ -654,7 +655,8 @@ func (c *Checker) toolsJSONSchemaProbe(ctx context.Context, effort string) Probe
 			return probe
 		}
 		messages = append(messages, llm.Message{Role: "assistant", ToolCalls: resp.ToolCalls})
-		for _, call := range resp.ToolCalls {
+		for i := range resp.ToolCalls {
+			call := &resp.ToolCalls[i]
 			content, err := executeToolCall(ctx, engine, call, allowedTools, &listed)
 			if err != nil {
 				c.logProgressFor(c.probeInfo(probe.Name, probe.ReasoningEffort), logging.StageTool, logging.StateError, fmt.Sprintf("%s error=%q", call.Name, err.Error()))
@@ -910,12 +912,15 @@ type toolArgs struct {
 	Depth int    `json:"depth"`
 }
 
-func executeToolCall(ctx context.Context, engine *memoryEngine, call llm.ToolCall, allowed map[string]struct{}, listed *bool) (string, error) {
+func executeToolCall(ctx context.Context, engine *memoryEngine, call *llm.ToolCall, allowed map[string]struct{}, listed *bool) (string, error) {
 	if _, ok := allowed[call.Name]; !ok {
 		return "", fmt.Errorf("unsupported tool %q", call.Name)
 	}
 	var args toolArgs
 	if strings.TrimSpace(call.Arguments) != "" {
+		if _, err := toolcatalog.NormalizeCallArguments(call); err != nil {
+			return "", fmt.Errorf("invalid arguments for %s: %w", call.Name, err)
+		}
 		if err := json.Unmarshal([]byte(call.Arguments), &args); err != nil {
 			return "", fmt.Errorf("invalid arguments for %s: %w", call.Name, err)
 		}

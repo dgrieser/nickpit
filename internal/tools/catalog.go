@@ -269,6 +269,27 @@ func lookupEntry(name string) (catalogEntry, bool) {
 	return catalogEntry{}, false
 }
 
+// NormalizeCallArguments decodes a single JSON object without rounding numbers.
+// Keep the arguments in tool history consistent with the values used for execution.
+func NormalizeCallArguments(call *llm.ToolCall) (map[string]any, error) {
+	dec := json.NewDecoder(strings.NewReader(call.Arguments))
+	dec.UseNumber()
+	var args map[string]any
+	if err := dec.Decode(&args); err != nil {
+		return nil, err
+	}
+	if strings.Trim(call.Arguments[dec.InputOffset():], " \t\r\n") != "" {
+		return nil, fmt.Errorf("unexpected data after tool arguments")
+	}
+	NormalizeIntegerArguments(call.Name, args)
+	encoded, err := json.Marshal(args)
+	if err != nil {
+		return nil, err
+	}
+	call.Arguments = string(encoded)
+	return args, nil
+}
+
 // NormalizeIntegerArguments canonicalizes exact integers, including negative
 // zero, for catalog integer parameters. Leave invalid values for the tool's
 // typed decoder so the caller receives its usual schema feedback.
