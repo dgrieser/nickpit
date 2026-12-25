@@ -854,6 +854,7 @@ func TestClientReviewRetriesPromptTooLong400OnceWithTrimmedPayload(t *testing.T)
 		`{"msg":"prompt too long"}`,
 		`{"message":"Bad Request","error":{"message":"Your prompt is too long."}}`,
 		`{"error":{"detail":"Bad request","input":"private"},"message":"prompt too long"}`,
+		`{"error":{"detail":"Bad request","input":"private"},"detail":"prompt too long"}`,
 		`{"error":{"detail":"prompt too long"},"message":"Bad request"}`,
 		`{"error":{"code":"context_length_exceeded","message":"Bad request"}}`,
 		`{"code":"context_length_exceeded","message":"Bad request"}`,
@@ -1188,6 +1189,26 @@ func TestRetrierBackoffParsesRetryAfterHTTPDate(t *testing.T) {
 	resp.Header.Set("Retry-After", "soon")
 	if got := retrier.Backoff(0, resp); got != time.Second {
 		t.Fatalf("malformed retry-after backoff = %v, want 1s", got)
+	}
+}
+
+func TestRetrierPrefersRetryAfterToMessage(t *testing.T) {
+	r := NewRetrier()
+	now := time.Date(2026, 5, 18, 18, 18, 0, 0, time.UTC)
+	r.now = func() time.Time { return now }
+	for _, tc := range []struct {
+		header, message string
+		want            time.Duration
+	}{
+		{"120", "Try again in 1s", 2 * time.Minute},
+		{now.Add(time.Minute).Format(http.TimeFormat), "Try again in 1s", time.Minute},
+		{"600", "Try again in 1s", r.MaxRateLimitDelay()},
+		{"invalid", "Try again in 20s", 20 * time.Second},
+	} {
+		resp := &http.Response{StatusCode: http.StatusTooManyRequests, Header: http.Header{"Retry-After": {tc.header}}}
+		if got := r.BackoffForHTTPStatus(0, resp.StatusCode, resp, tc.message); got != tc.want {
+			t.Errorf("Retry-After %q and %q: wait %s, want %s", tc.header, tc.message, got, tc.want)
+		}
 	}
 }
 
@@ -1597,6 +1618,21 @@ func TestMergeContentToolCallsPreservesDuplicateXMLArgumentsForValidation(t *tes
 		if len(calls) != 2 || calls[0] != valid || calls[1].Arguments != `{"query":"foo","query":"001"}` || cleaned != "" || recovered != 1 {
 			t.Errorf("key %q: calls = %+v, content = %q, recovered = %d", key, calls, cleaned, recovered)
 		}
+	}
+}
+
+func TestParseXMLToolCallsHexadecimalSearchArguments(t *testing.T) {
+	tools := []ToolDefinition{{
+		Name:       "search",
+		Parameters: json.RawMessage(`{"properties":{"query":{"type":"string"},"max_results":{"type":"integer"}}}`),
+	}}
+	content := `<tool_call>search
+		<arg_key>query</arg_key><arg_value>0x1p2</arg_value>
+		<arg_key>max_results</arg_key><arg_value>0x1p2</arg_value>
+	</tool_call>`
+	calls, _ := parseXMLToolCalls(content, tools)
+	if len(calls) != 1 || calls[0].Arguments != `{"max_results":4,"query":"0x1p2"}` {
+		t.Fatalf("unexpected search calls: %+v", calls)
 	}
 }
 
@@ -5783,6 +5819,14 @@ func TestParseXMLToolCallArgumentValueParsesNumbersBeforeBools(t *testing.T) {
 		{"9223372036854775809", json.Number("9223372036854775809")},
 		{"9_007_199_254_740_993", json.Number("9007199254740993")},
 		{"+01_000.0_5e-1_0", json.Number("1000.05e-10")},
+		{"0x1p2", json.Number("4")},
+		{"-0X1.8P-1", json.Number("-0.75")},
+		{"0x20_0000_0000_0001p0", json.Number("9007199254740993")},
+		{"0x1.00000000000001p0", json.Number("1.00000000000000001387778780781445675529539585113525390625")},
+		{"0x1p1024", "0x1p1024"},
+		{"-0x0.0p-99", json.Number("0")},
+		{"0x1p-10000000", "0x1p-10000000"},
+		{"0x1p", "0x1p"},
 		{"1__000", "1__000"},
 		{"1_.0", "1_.0"},
 		{"1e309", "1e309"},

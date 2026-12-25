@@ -11,6 +11,7 @@ import (
 	"html"
 	"io"
 	"maps"
+	"math/big"
 	"net"
 	"net/http"
 	"net/url"
@@ -1665,9 +1666,6 @@ func (c *OpenAIClient) reviewStream(ctx context.Context, payload openai.ChatComp
 				waitFor := c.retrier.BackoffForHTTPStatus(retries.backoffAttempt(status), status, resp, statusErr.message)
 				var retryLine string
 				if status == http.StatusTooManyRequests {
-					if _, ok := c.retrier.RateLimitMessageDelay(statusErr.message); ok {
-						c.logf(ctx, "Retry honoring 429 reset hint: %s", waitFor)
-					}
 					if budget := c.retrier.MaxTotalRateLimitWait; budget > 0 && retries.waited+waitFor > budget {
 						c.logf(ctx, "Rate limit retry budget exhausted: waited=%s next_wait=%s budget=%s", retries.waited, waitFor, budget)
 						// The budget is not spent, the next wait simply does not
@@ -2550,7 +2548,23 @@ func parseXMLToolCallArgumentValue(value string) any {
 	}
 	// ParseFloat checks separator placement and range. Build the JSON
 	// number from the original digits to avoid rounding large identifiers.
-	_, numberErr := strconv.ParseFloat(value, 64)
+	parsed, numberErr := strconv.ParseFloat(value, 64)
+	if numberErr == nil && strings.ContainsAny(value, "pP") {
+		// JSON has no hexadecimal floats. Convert the original binary
+		// fraction exactly, preserving integers beyond float64 precision.
+		// Avoid expanding an underflowing exponent into millions of zeros.
+		if parsed == 0 {
+			mantissa := value[:strings.IndexAny(value, "pP")]
+			if strings.Trim(mantissa, "+-0xX._") == "" {
+				return json.Number("0")
+			}
+			return value
+		}
+		if rat, ok := new(big.Rat).SetString(value); ok {
+			places, _ := rat.FloatPrec()
+			return json.Number(rat.FloatString(places))
+		}
+	}
 	if parts := xmlDecimalPattern.FindStringSubmatch(strings.ReplaceAll(value, "_", "")); numberErr == nil && parts != nil {
 		mantissa := strings.TrimLeft(parts[2], "0")
 		if mantissa == "" || mantissa[0] == '.' {

@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/mittwald/cli-kit/ai"
-	"github.com/mittwald/cli-kit/ai/retryafter"
 )
 
 type Retrier struct {
@@ -63,30 +62,25 @@ func (r *Retrier) ShouldRetry(status int) bool {
 
 func (r *Retrier) BackoffForHTTPStatus(attempt, status int, resp *http.Response, message string) time.Duration {
 	if status == http.StatusTooManyRequests {
-		if delay, ok := r.RateLimitMessageDelay(message); ok {
-			return max(delay, r.InitialBackoff)
-		}
+		e := &ai.Error{Status: status, Message: message}
+		e.SetResponse(resp)
+		return r.providerRetrier().RateLimitBackoff(attempt, e)
 	}
 	return r.Backoff(attempt, resp)
 }
 
 func (r *Retrier) Backoff(attempt int, resp *http.Response) time.Duration {
-	rt := ai.Retrier{
+	return r.providerRetrier().Backoff(attempt, resp)
+}
+
+func (r *Retrier) providerRetrier() *ai.Retrier {
+	return &ai.Retrier{
 		InitialBackoff: r.InitialBackoff,
 		MaxBackoff:     r.MaxBackoff,
 		MaxRetryAfter:  r.MaxRateLimitDelay(),
 		Now:            r.now,
 		Random:         r.rand,
 	}
-	return rt.Backoff(attempt, resp)
-}
-
-func (r *Retrier) RateLimitMessageDelay(message string) (time.Duration, bool) {
-	now := time.Now
-	if r.now != nil {
-		now = r.now
-	}
-	return retryafter.Text(message, now(), r.MaxRateLimitDelay())
 }
 
 func (r *Retrier) WaitFor(ctx context.Context, d time.Duration) error { return ai.Wait(ctx, d) }
