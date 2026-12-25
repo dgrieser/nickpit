@@ -849,6 +849,7 @@ func TestClientReviewRetriesPromptTooLong400OnceWithTrimmedPayload(t *testing.T)
 	})
 	for _, body := range []string{
 		"Your prompt is too long. Please reduce the length and try again.",
+		"[BadRequest] prompt too long",
 		`{"error":"Bad Request","message":"Your prompt is too long."}`,
 		`{"msg":"prompt too long"}`,
 		`{"message":"Bad Request","error":{"message":"Your prompt is too long."}}`,
