@@ -2515,8 +2515,12 @@ func parseXMLToolCallArgumentValue(value string) any {
 }
 
 func canonicalToolCallKey(call ToolCall) string {
-	// Use the same lossless normalization as the agent loop. Decoding
-	// through float64 can collapse distinct calls before validation.
+	// Model checks validate the original JSON. Keep malformed calls distinct
+	// from valid ones until then. A missing ID still allows a repaired match
+	// so an executable structured or XML call can replace the unusable one.
+	if strings.TrimSpace(call.ID) != "" && strings.TrimSpace(call.Arguments) != "" && !json.Valid([]byte(call.Arguments)) {
+		return call.Name + "\x00" + call.Arguments
+	}
 	normalized, ok := NormalizeToolCallArguments(call.Arguments)
 	if !ok {
 		normalized = call.Arguments

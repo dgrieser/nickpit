@@ -1575,6 +1575,19 @@ func TestMergeContentToolCallsPrefersUsableID(t *testing.T) {
 	}
 }
 
+func TestMergeContentToolCallsKeepsMalformedArgumentsForValidation(t *testing.T) {
+	valid := ToolCall{ID: "valid", Name: "list_files", Arguments: `{"depth":2}`}
+	for _, args := range []string{`{"depth":2,}`, `{'depth':2}`, `{"depth":2} {}`} {
+		invalid := ToolCall{ID: "invalid", Name: "list_files", Arguments: args}
+		for _, calls := range [][]ToolCall{{valid, invalid}, {invalid, valid}} {
+			got, _, _ := mergeContentToolCalls(calls, "")
+			if !slices.Equal(got, calls) {
+				t.Errorf("merged calls = %v, want %v", got, calls)
+			}
+		}
+	}
+}
+
 func TestMergeContentToolCallsPreservesExactNumbers(t *testing.T) {
 	calls := []ToolCall{
 		{ID: "fraction", Name: "search", Arguments: `{"query":"foo","max_results":5.0000000000000001}`},
