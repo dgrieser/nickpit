@@ -3169,6 +3169,22 @@ func TestClientReviewTreatsReasoningOnlyPeerInternalStreamErrorAsBudgetExhausted
 }
 
 func TestClientReviewRetriesRepeatedOutputChunkAtSameEffort(t *testing.T) {
+	t.Run("transport error", func(t *testing.T) {
+		testRepeatedOutputChunkRetry(t, &errorAfterReader{
+			reader: bytes.NewReader(nil),
+			err:    errors.New("error, litellm.MidStreamFallbackError: litellm.InternalServerError: The model is repeating the same chunk = \n\n\n\n.. Received Model Group=Qwen3.5-122B-A10B-FP8\nAvailable Model Group Fallbacks=None"),
+		})
+	})
+	t.Run("SSE error ending in newlines", func(t *testing.T) {
+		body := sseChunk(t, map[string]any{
+			"error": map[string]string{"message": "The model is repeating the same chunk = \n\n\n"},
+		})
+		testRepeatedOutputChunkRetry(t, io.NopCloser(strings.NewReader(body)))
+	})
+}
+
+func testRepeatedOutputChunkRetry(t *testing.T, firstBody io.ReadCloser) {
+	t.Helper()
 	var efforts []string
 	client := NewOpenAIClient("http://example.test", "token", "model")
 	client.transport.base = roundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -3182,13 +3198,8 @@ func TestClientReviewRetriesRepeatedOutputChunkAtSameEffort(t *testing.T) {
 		effort, _ := payload["reasoning_effort"].(string)
 		efforts = append(efforts, effort)
 
-		var body io.ReadCloser
-		if len(efforts) == 1 {
-			body = &errorAfterReader{
-				reader: bytes.NewReader(nil),
-				err:    errors.New("error, litellm.MidStreamFallbackError: litellm.InternalServerError: The model is repeating the same chunk = \n\n\n\n.. Received Model Group=Qwen3.5-122B-A10B-FP8\nAvailable Model Group Fallbacks=None"),
-			}
-		} else {
+		body := firstBody
+		if len(efforts) > 1 {
 			body = io.NopCloser(strings.NewReader(validReviewStream(t)))
 		}
 
