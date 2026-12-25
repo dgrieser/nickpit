@@ -855,6 +855,7 @@ func TestClientReviewRetriesPromptTooLong400OnceWithTrimmedPayload(t *testing.T)
 		`{"message":"Bad Request","error":{"message":"Your prompt is too long."}}`,
 		`{"error":{"detail":"Bad request","input":"private"},"message":"prompt too long"}`,
 		`{"error":{"detail":"Bad request","input":"private"},"detail":"prompt too long"}`,
+		`{"error":{"detail":"Bad request","input":"private"},"error_description":"prompt too long"}`,
 		`{"error":{"detail":"prompt too long"},"message":"Bad request"}`,
 		`{"error":{"code":"context_length_exceeded","message":"Bad request"}}`,
 		`{"code":"context_length_exceeded","message":"Bad request"}`,
@@ -864,6 +865,7 @@ func TestClientReviewRetriesPromptTooLong400OnceWithTrimmedPayload(t *testing.T)
 		`{"detail":{"code":"context_length_exceeded"}}`,
 		`{"detail":[{"type":"context_length_exceeded"}]}`,
 		`{"detail":[{"code":"context_length_exceeded"}]}`,
+		`[{"code":"context_length_exceeded"}]`,
 		`{"detail":[{"msg":"prompt too long","input":"private"}]}`,
 	} {
 		t.Run(body, func(t *testing.T) {
@@ -4511,6 +4513,25 @@ data: {"choices":[{"delta":{"content":" last"},"finish_reason":"stop"}]}
 	}
 	if resp.RawResponse != "first middle last" {
 		t.Fatalf("streamed response = %q", resp.RawResponse)
+	}
+}
+
+func TestClientReviewKeepsFinishedResponseWithTruncatedUsage(t *testing.T) {
+	var attempts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		attempts.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, `data: {"choices":[{"delta":{"content":"finished"},"finish_reason":"stop"}]}
+
+data: {"choices":[],"usage":{"total_tokens":`)
+	}))
+	defer server.Close()
+	client := NewOpenAIClient(server.URL, "token", "model")
+	client.retrier.InitialBackoff = time.Millisecond
+	client.retrier.MaxBackoff = time.Millisecond
+	resp, err := client.Review(t.Context(), &ReviewRequest{UserContent: "user", SchemaKind: SchemaKindText})
+	if err != nil || resp == nil || resp.RawResponse != "finished" || attempts.Load() != 1 {
+		t.Fatalf("response=%+v err=%v attempts=%d", resp, err, attempts.Load())
 	}
 }
 
