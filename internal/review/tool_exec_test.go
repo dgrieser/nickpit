@@ -22,6 +22,41 @@ import (
 	"github.com/dgrieser/nickpit/internal/toollimits"
 )
 
+func TestRunAgentDeduplicatesIntegerArgumentsBeforeBudget(t *testing.T) {
+	client := &scriptedLLM{results: []scriptedLLMResult{
+		{resp: &llm.ReviewResponse{ToolCalls: []llm.ToolCall{
+			{ID: "first", Name: "search", Arguments: `{"query":"foo","max_results":5.0}`},
+			{ID: "second", Name: "search", Arguments: `{"max_results":5,"query":"foo"}`},
+			{ID: "third", Name: "search", Arguments: `{"query":"foo","max_results":50e-1}`},
+		}}},
+		{resp: nudgeReviewResponse("final", 1, nudgeFinding("A", 1))},
+	}}
+	engine := nudgeTestEngine(client)
+	result, err := engine.runAgent(t.Context(), nudgeTestToolAgent("review"), model.ReviewRequest{MaxToolCalls: 1, MaxOutputRetries: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.run.ToolCalls != 1 || len(result.toolMessages) != 1 || result.toolMessages[0].ToolCallID != "first" {
+		t.Fatalf("expected one search for the first call, got %d calls and %v", result.run.ToolCalls, result.toolMessages)
+	}
+}
+
+func TestFilterAgentToolCallsKeepsDistinctCalls(t *testing.T) {
+	tools := []llm.ToolDefinition{{Name: "search"}, {Name: "find_callers"}, {Name: "find_callees"}}
+	calls := []llm.ToolCall{
+		{ID: "a", Name: "search", Arguments: `{"max_results":5,"query":"foo"}`},
+		{ID: "b", Name: "search", Arguments: `{"max_results":5.0000000000000001,"query":"foo"}`},
+		{ID: "c", Name: "search", Arguments: `{"id":9007199254740992,"query":"foo"}`},
+		{ID: "d", Name: "search", Arguments: `{"id":9007199254740993,"query":"foo"}`},
+		{ID: "e", Name: "find_callers", Arguments: `{"symbol":"foo"}`},
+		{ID: "f", Name: "find_callees", Arguments: `{"symbol":"foo"}`},
+	}
+	got, dropped := filterAgentToolCalls(calls, tools)
+	if dropped != 0 || !reflect.DeepEqual(got, calls) {
+		t.Fatalf("got %v, dropped %d, want all distinct calls unchanged", got, dropped)
+	}
+}
+
 func TestFilterAgentToolCallsNormalizesIntegerParameters(t *testing.T) {
 	tools := []llm.ToolDefinition{{Name: "search"}, {Name: "list_files"}}
 	calls := []llm.ToolCall{

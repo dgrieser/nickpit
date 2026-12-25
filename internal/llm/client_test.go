@@ -1553,6 +1553,24 @@ func TestClientReviewRecoversXMLToolCallsFromContent(t *testing.T) {
 	}
 }
 
+func TestMergeContentToolCallsPrefersUsableID(t *testing.T) {
+	const content = `answer<tool_call>search<arg_key>query</arg_key><arg_value>foo</arg_value></tool_call>`
+	for _, id := range []string{"", "  "} {
+		invalid := ToolCall{ID: id, Name: "search", Arguments: `{'query':'foo',}`}
+		got, cleaned, recovered := mergeContentToolCalls([]ToolCall{invalid}, content)
+		want := ToolCall{ID: "xml_tool_call_1", Name: "search", Arguments: `{"query":"foo"}`}
+		if !slices.Equal(got, []ToolCall{want}) || cleaned != "answer" || recovered != 1 {
+			t.Errorf("id %q: calls = %v, content = %q, recovered = %d", id, got, cleaned, recovered)
+		}
+
+		valid := ToolCall{ID: "structured", Name: "search", Arguments: `{"query":"foo"}`}
+		got, _, recovered = mergeContentToolCalls([]ToolCall{invalid, valid, invalid}, content)
+		if !slices.Equal(got, []ToolCall{valid}) || recovered != 0 {
+			t.Errorf("id %q: calls = %v, recovered = %d, want valid structured call only", id, got, recovered)
+		}
+	}
+}
+
 func TestMergeContentToolCallsPreservesExactNumbers(t *testing.T) {
 	calls := []ToolCall{
 		{ID: "fraction", Name: "search", Arguments: `{"query":"foo","max_results":5.0000000000000001}`},

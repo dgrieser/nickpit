@@ -678,15 +678,22 @@ func filterAgentToolCalls(toolCalls []llm.ToolCall, tools []llm.ToolDefinition) 
 		}
 	}
 	valid := make([]llm.ToolCall, 0, len(toolCalls))
-	dropped := 0
+	// Only the tool catalog can tell which numbers are integer arguments.
+	// Deduplicate after that normalization and before charging the budget.
+	type callKey struct{ name, arguments string }
+	seen := make(map[callKey]struct{}, len(toolCalls))
 	for _, toolCall := range toolCalls {
-		if normalizeAgentToolCall(&toolCall, knownTools) {
-			valid = append(valid, toolCall)
-		} else {
-			dropped++
+		if !normalizeAgentToolCall(&toolCall, knownTools) {
+			continue
 		}
+		key := callKey{toolCall.Name, toolCall.Arguments}
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		valid = append(valid, toolCall)
 	}
-	return valid, dropped
+	return valid, len(toolCalls) - len(valid)
 }
 
 func normalizeAgentToolCall(toolCall *llm.ToolCall, knownTools map[string]struct{}) bool {

@@ -2415,25 +2415,31 @@ func mergeContentToolCalls(structured []ToolCall, content string) ([]ToolCall, s
 	}
 
 	merged := make([]ToolCall, 0, len(structured)+len(xmlCalls))
-	seen := make(map[string]struct{}, len(structured)+len(xmlCalls))
-	for _, call := range structured {
+	seen := make(map[string]int, cap(merged))
+	add := func(call ToolCall) bool {
 		key := canonicalToolCallKey(call)
-		if _, ok := seen[key]; ok {
-			continue
+		if i, ok := seen[key]; ok {
+			// A repaired call without an ID cannot be executed. Keep it for
+			// invalid-call feedback only if no usable equivalent arrives.
+			if strings.TrimSpace(merged[i].ID) == "" && strings.TrimSpace(call.ID) != "" {
+				merged[i] = call
+				return true
+			}
+			return false
 		}
-		seen[key] = struct{}{}
+		seen[key] = len(merged)
 		merged = append(merged, call)
+		return true
+	}
+	for _, call := range structured {
+		add(call)
 	}
 
 	recoveredXMLToolCalls := 0
 	for _, call := range xmlCalls {
-		key := canonicalToolCallKey(call)
-		if _, ok := seen[key]; ok {
-			continue
+		if add(call) {
+			recoveredXMLToolCalls++
 		}
-		seen[key] = struct{}{}
-		merged = append(merged, call)
-		recoveredXMLToolCalls++
 	}
 	return merged, cleanedContent, recoveredXMLToolCalls
 }
