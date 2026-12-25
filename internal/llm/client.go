@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"html"
@@ -2518,7 +2519,8 @@ func canonicalToolCallKey(call ToolCall) string {
 	// Model checks validate the original JSON. Keep malformed calls distinct
 	// from valid ones until then. A missing ID still allows a repaired match
 	// so an executable structured or XML call can replace the unusable one.
-	if strings.TrimSpace(call.ID) != "" && strings.TrimSpace(call.Arguments) != "" && !json.Valid([]byte(call.Arguments)) {
+	// jsontext also catches duplicate names before a map can hide them.
+	if strings.TrimSpace(call.ID) != "" && strings.TrimSpace(call.Arguments) != "" && !jsontext.Value(call.Arguments).IsValid() {
 		return call.Name + "\x00" + call.Arguments
 	}
 	normalized, ok := NormalizeToolCallArguments(call.Arguments)

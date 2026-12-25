@@ -2,6 +2,7 @@ package tools
 
 import (
 	"encoding/json"
+	"encoding/json/jsontext"
 	"fmt"
 	"math/big"
 	"sort"
@@ -270,20 +271,23 @@ func lookupEntry(name string) (catalogEntry, bool) {
 }
 
 // DeduplicateCalls compacts one batch of normalized calls in place, keeping
-// the first ID for each distinct tool and argument pair.
+// the first usable ID for each distinct tool and argument pair.
 func DeduplicateCalls(calls []llm.ToolCall) []llm.ToolCall {
 	if len(calls) < 2 {
 		return calls
 	}
 	type callKey struct{ name, arguments string }
-	seen := make(map[callKey]struct{}, len(calls))
+	seen := make(map[callKey]int, len(calls))
 	unique := calls[:0]
 	for _, call := range calls {
 		key := callKey{call.Name, call.Arguments}
-		if _, ok := seen[key]; ok {
+		if i, ok := seen[key]; ok {
+			if strings.TrimSpace(unique[i].ID) == "" && strings.TrimSpace(call.ID) != "" {
+				unique[i] = call
+			}
 			continue
 		}
-		seen[key] = struct{}{}
+		seen[key] = len(unique)
 		unique = append(unique, call)
 	}
 	return unique
@@ -292,14 +296,32 @@ func DeduplicateCalls(calls []llm.ToolCall) []llm.ToolCall {
 // NormalizeCallArguments decodes a single JSON object without rounding numbers.
 // Keep the arguments in tool history consistent with the values used for execution.
 func NormalizeCallArguments(call *llm.ToolCall) (map[string]any, error) {
+	// Check for duplicate names before map decoding keeps only the last value.
+	raw := jsontext.Value(call.Arguments)
+	if raw.Kind() != '{' || !raw.IsValid() {
+		return nil, fmt.Errorf("expected a single JSON object with unique argument names")
+	}
 	dec := json.NewDecoder(strings.NewReader(call.Arguments))
 	dec.UseNumber()
 	var args map[string]any
 	if err := dec.Decode(&args); err != nil {
 		return nil, err
 	}
-	if strings.Trim(call.Arguments[dec.InputOffset():], " \t\r\n") != "" {
-		return nil, fmt.Errorf("unexpected data after tool arguments")
+	// The typed tool decoder matches fields case-insensitively. Reject
+	// competing spellings before marshaling can change their order.
+	entry, _ := lookupEntry(call.Name)
+	for key, value := range args {
+		for _, param := range entry.Parameters {
+			if key == param.Name || !strings.EqualFold(key, param.Name) {
+				continue
+			}
+			if _, duplicate := args[param.Name]; duplicate {
+				return nil, fmt.Errorf("duplicate argument %q", param.Name)
+			}
+			args[param.Name] = value
+			delete(args, key)
+			break
+		}
 	}
 	NormalizeIntegerArguments(call.Name, args)
 	encoded, err := json.Marshal(args)

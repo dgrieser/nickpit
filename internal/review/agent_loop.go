@@ -2,6 +2,7 @@ package review
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -694,11 +695,17 @@ func normalizeAgentToolCall(toolCall *llm.ToolCall, knownTools map[string]struct
 	if _, ok := knownTools[toolCall.Name]; !ok {
 		return false
 	}
-	normalized, ok := llm.NormalizeToolCallArguments(toolCall.Arguments)
-	if !ok {
-		return false
+	// Keep every member through syntax repair so the catalog can reject
+	// duplicates before any map-based normalization.
+	if strings.TrimSpace(toolCall.Arguments) == "" {
+		toolCall.Arguments = "{}"
+	} else {
+		var raw json.RawMessage
+		if err := llm.LenientUnmarshal(toolCall.Arguments, &raw); err != nil {
+			return false
+		}
+		toolCall.Arguments = string(raw)
 	}
-	toolCall.Arguments = normalized
 	args, err := tools.NormalizeCallArguments(toolCall)
 	if err != nil {
 		return false

@@ -705,9 +705,10 @@ func TestToolProbesNormalizeIntegerDepth(t *testing.T) {
 		t.Run(probe.name+"/equivalent calls", func(t *testing.T) {
 			client := &scriptedClient{responses: []scriptedResponse{
 				{resp: &llm.ReviewResponse{ToolCalls: []llm.ToolCall{
-					{ID: "first", Name: "list_files", Arguments: `{"depth":2.0}`},
-					{ID: "second", Name: "list_files", Arguments: `{"depth":2}`},
-					{ID: "third", Name: "list_files", Arguments: `{"depth":20e-1}`},
+					{ID: "  ", Name: "list_files", Arguments: `{"depth":2.0}`},
+					{ID: "first", Name: "list_files", Arguments: `{"depth":2}`},
+					{ID: "second", Name: "list_files", Arguments: `{"depth":20e-1}`},
+					{ID: "third", Name: "list_files", Arguments: `{"DEPTH":2.0}`},
 				}}},
 				{resp: &llm.ReviewResponse{RawResponse: probe.final}},
 			}}
@@ -721,6 +722,19 @@ func TestToolProbesNormalizeIntegerDepth(t *testing.T) {
 			}
 			if call := messages[2].ToolCalls[0]; call.ID != "first" || call.Arguments != `{"depth":2}` {
 				t.Fatalf("expected first normalized call, got %+v", call)
+			}
+		})
+		t.Run(probe.name+"/no usable ID", func(t *testing.T) {
+			client := &scriptedClient{responses: []scriptedResponse{
+				{resp: &llm.ReviewResponse{ToolCalls: []llm.ToolCall{
+					{Name: "list_files", Arguments: `{"depth":2.0}`},
+					{ID: " ", Name: "list_files", Arguments: `{"depth":2}`},
+				}}},
+				{resp: &llm.ReviewResponse{RawResponse: probe.final}},
+			}}
+			result := probe.run(New(client, config.Profile{Model: "model"}), t.Context(), "high")
+			if result.Status != StatusFailed || !strings.Contains(result.Error, "missing tool call ID") || len(client.reqs) != 1 {
+				t.Fatalf("probe = %+v, requests = %d", result, len(client.reqs))
 			}
 		})
 		t.Run(probe.name+"/different calls", func(t *testing.T) {
@@ -746,6 +760,11 @@ func TestToolProbesNormalizeIntegerDepth(t *testing.T) {
 			{`{"depth":9223372036854775808}`, StatusFailed},
 			{`{"depth":"2"}`, StatusFailed},
 			{`{"depth":2.0} {}`, StatusFailed},
+			{`{"path":"","PATH":"internal"}`, StatusFailed},
+			{`{"PATH":"internal","path":""}`, StatusFailed},
+			{`{"depth":"bad","depth":2}`, StatusFailed},
+			{`{"depth":2,"de\u0070th":3}`, StatusFailed},
+			{`{"Depth":2,"DEPTH":3}`, StatusFailed},
 		} {
 			t.Run(probe.name+"/"+tc.args, func(t *testing.T) {
 				client := &scriptedClient{responses: []scriptedResponse{

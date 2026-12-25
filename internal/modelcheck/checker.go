@@ -921,6 +921,11 @@ func (c *Checker) executeProbeTools(ctx context.Context, probe ProbeResult, engi
 		}
 	}
 	calls = toolcatalog.DeduplicateCalls(calls)
+	for _, call := range calls {
+		if strings.TrimSpace(call.ID) == "" {
+			return fail(call.Name, fmt.Errorf("missing tool call ID for %s", call.Name))
+		}
+	}
 	messages := []llm.Message{{Role: "assistant", ToolCalls: calls}}
 	for _, call := range calls {
 		content, err := executeToolCall(ctx, engine, call, listed)
