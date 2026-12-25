@@ -852,6 +852,7 @@ func TestClientReviewRetriesPromptTooLong400OnceWithTrimmedPayload(t *testing.T)
 		`{"error":"Bad Request","message":"Your prompt is too long."}`,
 		`{"message":"Bad Request","error":{"message":"Your prompt is too long."}}`,
 		`{"error":{"code":"context_length_exceeded","message":"Bad request"}}`,
+		`{"code":"context_length_exceeded","message":"Bad request"}`,
 	} {
 		t.Run(body, func(t *testing.T) {
 			testPromptTooLongRetry(t, body)
@@ -4041,6 +4042,9 @@ func TestClientReviewContinuesAfterRejectedOriginalReasoningEffort(t *testing.T)
 	})
 	t.Run("validation location", func(t *testing.T) {
 		testRejectedOriginalEffort(t, http.StatusUnprocessableEntity, `{"detail":[{"loc":["body","reasoning_effort"],"msg":"invalid value","input":"private"}]}`)
+	})
+	t.Run("error parameter", func(t *testing.T) {
+		testRejectedOriginalEffort(t, http.StatusBadRequest, `{"error":{"param":"reasoning_effort","message":"unsupported","input":"private"}}`)
 	})
 }
 
