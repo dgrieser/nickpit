@@ -866,6 +866,7 @@ func TestClientReviewRetriesPromptTooLong400OnceWithTrimmedPayload(t *testing.T)
 		`{"errors":{"prompt":["Prompt is too long"]}}`,
 		`{"errors":{"input":["Input is too long"]}}`,
 		`{"errors":{"input":["context_length_exceeded"]}}`,
+		`{"errors":{"input":["Maximum context length exceeded"]}}`,
 		`{"code":"context_length_exceeded","message":"Bad request"}`,
 		`{"error":{"type":"context_length_exceeded"}}`,
 		`{"type":"context_length_exceeded"}`,
@@ -1241,6 +1242,8 @@ func TestClientReviewHonorsResetInMasked429Error(t *testing.T) {
 		`{"error":{"message":"Too many requests","reset_at":1779128310}}`,
 		`{"msg":"Too many requests","retry_after":"2026-05-18T18:18:30Z"}`,
 		`{"error":{"message":"Too many requests","retry_after":1779128310}}`,
+		`{"msg":"Too many requests","reset":"2026-05-18T18:18:30Z"}`,
+		`{"error":{"message":"Too many requests","reset":1779128310}}`,
 	} {
 		t.Run(body, func(t *testing.T) {
 			testRateLimitWaitBudget(t, body)
@@ -4232,6 +4235,12 @@ func TestClientReviewContinuesAfterRejectedOriginalReasoningEffort(t *testing.T)
 	t.Run("contracted reasoning rejection in scalar error", func(t *testing.T) {
 		testRejectedOriginalEffort(t, http.StatusUnprocessableEntity, `{"msg":"Bad request","error":"This model doesn't support reasoning"}`)
 	})
+	t.Run("invalid reasoning value in scalar error", func(t *testing.T) {
+		testRejectedOriginalEffort(t, http.StatusUnprocessableEntity, `{"msg":"Bad request","error":"Invalid value for reasoning: high"}`)
+	})
+	t.Run("custom effort variant in scalar error", func(t *testing.T) {
+		testRejectedEffort(t, "provider-high", http.StatusUnprocessableEntity, `{"msg":"Bad request","error":"unknown variant \"provider-high\""}`)
+	})
 	t.Run("top-level location", func(t *testing.T) {
 		testRejectedOriginalEffort(t, http.StatusUnprocessableEntity, `{"loc":["body","reasoning_effort"],"msg":"invalid value","input":"private"}`)
 	})
@@ -4248,6 +4257,11 @@ func TestClientReviewContinuesAfterRejectedOriginalReasoningEffort(t *testing.T)
 
 func testRejectedOriginalEffort(t *testing.T, status int, body string) {
 	t.Helper()
+	testRejectedEffort(t, "high", status, body)
+}
+
+func testRejectedEffort(t *testing.T, original string, status int, body string) {
+	t.Helper()
 	var efforts []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var payload map[string]any
@@ -4257,7 +4271,7 @@ func testRejectedOriginalEffort(t *testing.T, status int, body string) {
 		effort, _ := payload["reasoning_effort"].(string)
 		efforts = append(efforts, effort)
 		switch effort {
-		case "high":
+		case original:
 			w.WriteHeader(status)
 			if _, err := io.WriteString(w, body); err != nil {
 				t.Fatalf("write error: %v", err)
@@ -4275,12 +4289,12 @@ func testRejectedOriginalEffort(t *testing.T, status int, body string) {
 	resp, err := client.Review(context.Background(), &ReviewRequest{
 		SystemPrompt:    "system",
 		UserContent:     "user",
-		ReasoningEffort: "high",
+		ReasoningEffort: original,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := strings.Join(efforts, ","), "high,low"; got != want {
+	if got, want := strings.Join(efforts, ","), original+",low"; got != want {
 		t.Fatalf("reasoning efforts = %s, want %s", got, want)
 	}
 	if resp.ReasoningEffort != "low" {
