@@ -865,6 +865,7 @@ func TestClientReviewRetriesPromptTooLong400OnceWithTrimmedPayload(t *testing.T)
 		`{"errors":{"messages":["Prompt is too long"]}}`,
 		`{"errors":{"prompt":["Prompt is too long"]}}`,
 		`{"errors":{"input":["Input is too long"]}}`,
+		`{"errors":{"input":["context_length_exceeded"]}}`,
 		`{"code":"context_length_exceeded","message":"Bad request"}`,
 		`{"error":{"type":"context_length_exceeded"}}`,
 		`{"type":"context_length_exceeded"}`,
@@ -4227,6 +4228,9 @@ func TestClientReviewContinuesAfterRejectedOriginalReasoningEffort(t *testing.T)
 	})
 	t.Run("unsupported reasoning in scalar error", func(t *testing.T) {
 		testRejectedOriginalEffort(t, http.StatusUnprocessableEntity, `{"msg":"Bad request","error":"Reasoning is not supported"}`)
+	})
+	t.Run("contracted reasoning rejection in scalar error", func(t *testing.T) {
+		testRejectedOriginalEffort(t, http.StatusUnprocessableEntity, `{"msg":"Bad request","error":"This model doesn't support reasoning"}`)
 	})
 	t.Run("top-level location", func(t *testing.T) {
 		testRejectedOriginalEffort(t, http.StatusUnprocessableEntity, `{"loc":["body","reasoning_effort"],"msg":"invalid value","input":"private"}`)
