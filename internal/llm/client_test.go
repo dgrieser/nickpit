@@ -868,6 +868,8 @@ func TestClientReviewRetriesPromptTooLong400OnceWithTrimmedPayload(t *testing.T)
 		`{"errors":{"input":["context_length_exceeded"]}}`,
 		`{"errors":{"input":["Maximum context length exceeded"]}}`,
 		`{"errors":{"input":["Prompt is too long"]}}`,
+		`{"errors":{"input":["Prompt too long"]}}`,
+		`{"errors":{"input":["Prompt length exceeded"]}}`,
 		`{"code":"context_length_exceeded","message":"Bad request"}`,
 		`{"error":{"type":"context_length_exceeded"}}`,
 		`{"type":"context_length_exceeded"}`,
@@ -1247,6 +1249,8 @@ func TestClientReviewHonorsResetInMasked429Error(t *testing.T) {
 		`{"error":{"message":"Too many requests","reset":1779128310}}`,
 		`{"msg":"Too many requests","retry_at":"2026-05-18T18:18:30Z"}`,
 		`{"error":{"message":"Too many requests","retry_at":1779128310}}`,
+		`{"msg":"Too many requests","retryAfter":"2026-05-18T18:18:30Z"}`,
+		`{"error":{"message":"Too many requests","retryAfter":1779128310}}`,
 	} {
 		t.Run(body, func(t *testing.T) {
 			testRateLimitWaitBudget(t, body)
@@ -4244,6 +4248,9 @@ func TestClientReviewContinuesAfterRejectedOriginalReasoningEffort(t *testing.T)
 	t.Run("invalid reasoning value before colon", func(t *testing.T) {
 		testRejectedOriginalEffort(t, http.StatusUnprocessableEntity, `{"msg":"Bad request","error":"Invalid reasoning value: high"}`)
 	})
+	t.Run("quoted reasoning parameter in scalar error", func(t *testing.T) {
+		testRejectedOriginalEffort(t, http.StatusUnprocessableEntity, `{"msg":"Bad request","error":"Invalid value for 'reasoning': high"}`)
+	})
 	t.Run("custom effort variant in scalar error", func(t *testing.T) {
 		testRejectedEffort(t, "provider-high", http.StatusUnprocessableEntity, `{"msg":"Bad request","error":"unknown variant \"provider-high\""}`)
 	})
@@ -4611,6 +4618,7 @@ func TestClientReviewKeepsFinishedResponseWithTruncatedTrailer(t *testing.T) {
 		{"model before choices", `data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1734,"model":"cut`},
 		{"partial null fingerprint", `data: {"choices":[],"usage":{"total_tokens":4},"system_fingerprint":nu`},
 		{"choices after usage", `data: {"usage":{"total_tokens":4},"choices":`},
+		{"obfuscation after usage", `data: {"usage":{"total_tokens":4},"obfuscation":"cut`},
 		{"done marker", "data: [DON"},
 		{"partial usage key", `data: {"choices":[],"usag`},
 	} {
