@@ -858,6 +858,8 @@ func TestClientReviewRetriesPromptTooLong400OnceWithTrimmedPayload(t *testing.T)
 		`{"error":{"detail":"Bad request","input":"private"},"error_description":"prompt too long"}`,
 		`{"error":{"detail":"prompt too long"},"message":"Bad request"}`,
 		`{"error":{"code":"context_length_exceeded","message":"Bad request"}}`,
+		`{"error":[{"code":"context_length_exceeded"}]}`,
+		`{"msg":"Bad request","error":"context_length_exceeded"}`,
 		`{"code":"context_length_exceeded","message":"Bad request"}`,
 		`{"error":{"type":"context_length_exceeded"}}`,
 		`{"type":"context_length_exceeded"}`,
@@ -4516,22 +4518,28 @@ data: {"choices":[{"delta":{"content":" last"},"finish_reason":"stop"}]}
 	}
 }
 
-func TestClientReviewKeepsFinishedResponseWithTruncatedUsage(t *testing.T) {
-	var attempts atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		attempts.Add(1)
-		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = io.WriteString(w, `data: {"choices":[{"delta":{"content":"finished"},"finish_reason":"stop"}]}
-
-data: {"choices":[],"usage":{"total_tokens":`)
-	}))
-	defer server.Close()
-	client := NewOpenAIClient(server.URL, "token", "model")
-	client.retrier.InitialBackoff = time.Millisecond
-	client.retrier.MaxBackoff = time.Millisecond
-	resp, err := client.Review(t.Context(), &ReviewRequest{UserContent: "user", SchemaKind: SchemaKindText})
-	if err != nil || resp == nil || resp.RawResponse != "finished" || attempts.Load() != 1 {
-		t.Fatalf("response=%+v err=%v attempts=%d", resp, err, attempts.Load())
+func TestClientReviewKeepsFinishedResponseWithTruncatedTrailer(t *testing.T) {
+	const finished = `data: {"choices":[{"delta":{"content":"finished"},"finish_reason":"stop"}]}` + "\n\n"
+	for _, tt := range []struct{ name, trailer string }{
+		{"usage", `data: {"choices":[],"usage":{"total_tokens":`},
+		{"done marker", "data: [DON"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var attempts atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				attempts.Add(1)
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, finished+tt.trailer)
+			}))
+			defer server.Close()
+			client := NewOpenAIClient(server.URL, "token", "model")
+			client.retrier.InitialBackoff = time.Millisecond
+			client.retrier.MaxBackoff = time.Millisecond
+			resp, err := client.Review(t.Context(), &ReviewRequest{UserContent: "user", SchemaKind: SchemaKindText})
+			if err != nil || resp == nil || resp.RawResponse != "finished" || attempts.Load() != 1 {
+				t.Fatalf("response=%+v err=%v attempts=%d", resp, err, attempts.Load())
+			}
+		})
 	}
 }
 
