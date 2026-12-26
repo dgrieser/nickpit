@@ -1,34 +1,18 @@
 package modelcheck
 
 import (
-	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/mittwald/cli-kit/ai/probe"
 
 	"github.com/dgrieser/nickpit/internal/config"
 	"github.com/dgrieser/nickpit/internal/model"
-	"github.com/mittwald/cli-kit/fsx"
 )
-
-type CachedCapabilities struct {
-	BaseURL string `json:"base_url"`
-	// Settings is a fingerprint of the request settings the probe ran with
-	// (model + sampling params + extra_body + reasoning_effort). It is part of
-	// the cache identity: changing any probed setting yields a different entry
-	// instead of a stale hit. Empty on legacy entries written before settings
-	// awareness, which therefore never match a non-empty fingerprint.
-	Settings   string                   `json:"settings"`
-	DetectedAt time.Time                `json:"detected_at"`
-	Capability config.ModelCapabilities `json:"capability"`
-}
-
-type capabilityCacheFile struct {
-	Entries []CachedCapabilities `json:"entries"`
-}
 
 func DefaultCachePath() (string, error) {
 	if dir := strings.TrimSpace(os.Getenv("NICKPIT_CACHE_DIR")); dir != "" {
@@ -65,50 +49,33 @@ func FindProfileCapabilityFor(profile config.Profile, model string) (config.Mode
 	return config.ModelCapabilities{}, false
 }
 
-func ReadCachedCapability(path, baseURL, model, settings string) (config.ModelCapabilities, bool, error) {
-	file, err := readCacheFile(path)
-	if err != nil {
-		return config.ModelCapabilities{}, false, err
+func cache(path string) *probe.Cache[config.ModelCapabilities] {
+	return &probe.Cache[config.ModelCapabilities]{
+		Path:           path,
+		Model:          func(v config.ModelCapabilities) string { return v.Model },
+		ReplaceCorrupt: true,
 	}
-	baseURL = NormalizeBaseURL(baseURL)
-	model = NormalizeModel(model)
-	for _, entry := range file.Entries {
-		if NormalizeBaseURL(entry.BaseURL) == baseURL && NormalizeModel(entry.Capability.Model) == model && entry.Settings == settings {
-			return cloneCapability(entry.Capability), true, nil
-		}
-	}
-	return config.ModelCapabilities{}, false, nil
 }
 
+func ReadCachedCapability(path, baseURL, model, settings string) (config.ModelCapabilities, bool, error) {
+	return cache(path).Lookup(NormalizeBaseURL(baseURL), model, settings)
+}
+
+// Each call creates its own probe.Cache, so serialize the read-modify-write
+// sequence across instances, including recovery from a malformed file.
+var cacheWriteMu sync.Mutex
+
 func WriteCachedCapability(path, baseURL, settings string, capability config.ModelCapabilities, detectedAt time.Time) error {
-	if path == "" {
-		return fmt.Errorf("modelcheck cache: empty path")
-	}
-	file, err := readCacheFile(path)
-	if err != nil {
-		file = capabilityCacheFile{}
-	}
-	baseURL = NormalizeBaseURL(baseURL)
-	capability = cloneCapability(capability)
+	cacheWriteMu.Lock()
+	defer cacheWriteMu.Unlock()
+
 	capability.Model = NormalizeModel(capability.Model)
-	entry := CachedCapabilities{
-		BaseURL:    baseURL,
+	return cache(path).Store(probe.Entry[config.ModelCapabilities]{
+		BaseURL:    NormalizeBaseURL(baseURL),
 		Settings:   settings,
-		DetectedAt: detectedAt.UTC(),
 		Capability: capability,
-	}
-	replaced := false
-	for i, existing := range file.Entries {
-		if NormalizeBaseURL(existing.BaseURL) == baseURL && NormalizeModel(existing.Capability.Model) == capability.Model && existing.Settings == settings {
-			file.Entries[i] = entry
-			replaced = true
-			break
-		}
-	}
-	if !replaced {
-		file.Entries = append(file.Entries, entry)
-	}
-	return writeCacheFile(path, file)
+		DetectedAt: detectedAt,
+	})
 }
 
 func CapabilityFromResult(result Result) config.ModelCapabilities {
@@ -160,41 +127,6 @@ func ResultFromCapability(capability config.ModelCapabilities, disableJSONRespon
 		Probes:                    probes,
 		PassedEfforts:             append([]string(nil), capability.Reasoning.Efforts...),
 	}
-}
-
-func readCacheFile(path string) (capabilityCacheFile, error) {
-	data, err := os.ReadFile(path) //nolint:gosec // G304: the cache file in nickpit's own cache directory
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return capabilityCacheFile{}, os.ErrNotExist
-		}
-		return capabilityCacheFile{}, fmt.Errorf("modelcheck cache: reading %s: %w", path, err)
-	}
-	if strings.TrimSpace(string(data)) == "" {
-		return capabilityCacheFile{}, nil
-	}
-	var file capabilityCacheFile
-	if err := json.Unmarshal(data, &file); err != nil {
-		return capabilityCacheFile{}, fmt.Errorf("modelcheck cache: parsing %s: %w", path, err)
-	}
-	return file, nil
-}
-
-func writeCacheFile(path string, file capabilityCacheFile) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return fmt.Errorf("modelcheck cache: creating directory: %w", err)
-	}
-	data, err := json.MarshalIndent(file, "", "  ")
-	if err != nil {
-		return fmt.Errorf("modelcheck cache: encoding: %w", err)
-	}
-	data = append(data, '\n')
-	// fsx.WriteFile keeps the 0600 mode the cache has always had and syncs the
-	// data before renaming it into place.
-	if err := fsx.WriteFile(path, data, 0o600); err != nil {
-		return fmt.Errorf("modelcheck cache: %w", err)
-	}
-	return nil
 }
 
 func cloneCapability(capability config.ModelCapabilities) config.ModelCapabilities {

@@ -22,6 +22,132 @@ import (
 	"github.com/dgrieser/nickpit/internal/toollimits"
 )
 
+func TestRunAgentDeduplicatesIntegerArgumentsBeforeBudget(t *testing.T) {
+	client := &scriptedLLM{results: []scriptedLLMResult{
+		{resp: &llm.ReviewResponse{ToolCalls: []llm.ToolCall{
+			{ID: "first", Name: "search", Arguments: `{"query":"foo","max_results":5.0,"context_lines":-0}`},
+			{ID: "second", Name: "search", Arguments: `{"max_results":5,"query":"foo","context_lines":-0.0}`},
+			{ID: "third", Name: "search", Arguments: `{"query":"foo","max_results":50e-1,"context_lines":0}`},
+		}}},
+		{resp: nudgeReviewResponse("final", 1, nudgeFinding("A", 1))},
+	}}
+	engine := nudgeTestEngine(client)
+	result, err := engine.runAgent(t.Context(), nudgeTestToolAgent("review"), model.ReviewRequest{MaxToolCalls: 1, MaxOutputRetries: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.run.ToolCalls != 1 || len(result.toolMessages) != 1 || result.toolMessages[0].ToolCallID != "first" {
+		t.Fatalf("expected one search for the first call, got %d calls and %v", result.run.ToolCalls, result.toolMessages)
+	}
+}
+
+func TestFilterAgentToolCallsKeepsDistinctCalls(t *testing.T) {
+	tools := []llm.ToolDefinition{{Name: "search"}, {Name: "find_callers"}, {Name: "find_callees"}}
+	calls := []llm.ToolCall{
+		{ID: "a", Name: "search", Arguments: `{"max_results":5,"query":"foo"}`},
+		{ID: "b", Name: "search", Arguments: `{"max_results":5.0000000000000001,"query":"foo"}`},
+		{ID: "c", Name: "search", Arguments: `{"id":9007199254740992,"query":"foo"}`},
+		{ID: "d", Name: "search", Arguments: `{"id":9007199254740993,"query":"foo"}`},
+		{ID: "e", Name: "find_callers", Arguments: `{"symbol":"foo"}`},
+		{ID: "f", Name: "find_callees", Arguments: `{"symbol":"foo"}`},
+	}
+	got, dropped := filterAgentToolCalls(calls, tools)
+	if dropped != 0 || !reflect.DeepEqual(got, calls) {
+		t.Fatalf("got %v, dropped %d, want all distinct calls unchanged", got, dropped)
+	}
+}
+
+func TestFilterAgentToolCallsRejectsDuplicateParametersAfterRepair(t *testing.T) {
+	calls := []llm.ToolCall{
+		{ID: "duplicate", Name: "list_files", Arguments: `{"depth":"bad","depth":2}`},
+		{ID: "xml_tool_call_1", Name: "search", Arguments: `{"query":"foo","query":"001"}`},
+		{ID: "case", Name: "list_files", Arguments: `{"path":"","PATH":"internal"}`},
+		{ID: "trailing", Name: "list_files", Arguments: `{"depth":"bad","depth":2,}`},
+		{ID: "quotes", Name: "list_files", Arguments: `{'depth':1,'depth':3}`},
+		{ID: "repaired", Name: "list_files", Arguments: `{'depth':2.0,}`},
+	}
+	got, dropped := filterAgentToolCalls(calls, []llm.ToolDefinition{{Name: "list_files"}, {Name: "search"}})
+	if len(got) != 1 || got[0].ID != "repaired" || got[0].Arguments != `{"depth":2}` || dropped != len(calls)-1 {
+		t.Fatalf("got %v, dropped %d", got, dropped)
+	}
+}
+
+func TestFilterAgentToolCallsRecoversObjectArguments(t *testing.T) {
+	definitions := []llm.ToolDefinition{{Name: "list_files"}, {Name: "search"}}
+	calls := []llm.ToolCall{
+		{ID: "root", Name: "list_files", Arguments: " null "},
+		{ID: "same", Name: "list_files", Arguments: "{}"},
+		{ID: "missing", Name: "search", Arguments: "null"},
+		{ID: "array", Name: "search", Arguments: `[{"query":"ignored"}]`},
+		{ID: "numbered", Name: "search", Arguments: `[1] {"query":"foo"}`},
+		{ID: "repaired", Name: "search", Arguments: `[2] {'query':'bar','max_results':5.0,}`},
+		{ID: "duplicate", Name: "search", Arguments: `[3] {"query":"a","query":"b"}`},
+	}
+	got, dropped := filterAgentToolCalls(calls, definitions)
+	want := []llm.ToolCall{
+		{ID: "root", Name: "list_files", Arguments: "{}"},
+		{ID: "numbered", Name: "search", Arguments: `{"query":"foo"}`},
+		{ID: "repaired", Name: "search", Arguments: `{"max_results":5,"query":"bar"}`},
+	}
+	if !reflect.DeepEqual(got, want) || dropped != len(calls)-len(want) {
+		t.Fatalf("got %+v, dropped %d, want %+v", got, dropped, want)
+	}
+}
+
+func TestFilterAgentToolCallsNormalizesIntegerParameters(t *testing.T) {
+	tools := []llm.ToolDefinition{{Name: "search"}, {Name: "list_files"}}
+	calls := []llm.ToolCall{
+		{ID: "a", Name: "search", Arguments: `{"query":"foo","max_results":5.0,"context_lines":0.0,"id":9007199254740993,"weight":1.20}`},
+		{ID: "b", Name: "list_files", Arguments: `{"depth":30e-1}`},
+		{ID: "c", Name: "search", Arguments: `{"query":"foo","max_results":5.0000000000000001}`},
+		{ID: "d", Name: "search", Arguments: `{"query":"foo","max_results":1e-1}`},
+		{ID: "e", Name: "search", Arguments: `{"query":"foo","max_results":9223372036854775808}`},
+		{ID: "f", Name: "search", Arguments: `{"query":"foo","max_results":"5"}`},
+	}
+	got, dropped := filterAgentToolCalls(calls, tools)
+	if len(got) != len(calls) || dropped != 0 {
+		t.Fatalf("got %v, dropped %d", got, dropped)
+	}
+	var args searchToolArgs
+	if err := parseToolArguments("search", got[0].Arguments, &args); err != nil {
+		t.Fatal(err)
+	}
+	if args.MaxResults != 5 || args.ContextLines == nil || *args.ContextLines != 0 ||
+		!strings.Contains(got[0].Arguments, `"id":9007199254740993`) ||
+		!strings.Contains(got[0].Arguments, `"weight":1.20`) || got[1].Arguments != `{"depth":3}` {
+		t.Fatalf("unexpected normalized tool calls: %v", got)
+	}
+	for _, invalid := range got[2:] {
+		var dst searchToolArgs
+		err := parseToolArguments("search", invalid.Arguments, &dst)
+		if err == nil || !strings.Contains(err.Error(), "expected "+toolArgumentSchema("search")) {
+			t.Errorf("missing schema feedback for %s: %v", invalid.Arguments, err)
+		}
+	}
+}
+
+func TestSearchIntegerArgumentsMatchDecoderCaseFolding(t *testing.T) {
+	calls := []llm.ToolCall{
+		{ID: "a", Name: "search", Arguments: `{"query":"foo","MAX_RESULTS":5.0,"Context_Lines":-0.0,"ID":9007199254740993,"Weight":1.20}`},
+		{ID: "b", Name: "search", Arguments: `{"query":"foo","Max_Results":5.0000000000000001}`},
+	}
+	got, dropped := filterAgentToolCalls(calls, []llm.ToolDefinition{{Name: "search"}})
+	if len(got) != 2 || dropped != 0 {
+		t.Fatalf("got %v, dropped %d", got, dropped)
+	}
+	var args searchToolArgs
+	if err := parseToolArguments("search", got[0].Arguments, &args); err != nil {
+		t.Fatal(err)
+	}
+	if args.MaxResults != 5 || args.ContextLines == nil || *args.ContextLines != 0 ||
+		!strings.Contains(got[0].Arguments, `"ID":9007199254740993`) || !strings.Contains(got[0].Arguments, `"Weight":1.20`) {
+		t.Fatalf("unexpected normalized arguments: %s", got[0].Arguments)
+	}
+	if err := parseToolArguments("search", got[1].Arguments, &args); err == nil {
+		t.Fatalf("fractional max_results accepted: %s", got[1].Arguments)
+	}
+}
+
 func writeRepoFile(t *testing.T, root, rel, content string) {
 	t.Helper()
 	path := filepath.Join(root, rel)

@@ -13,12 +13,15 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/mittwald/cli-kit/ai"
+
+	"gopkg.in/yaml.v3"
+
 	"github.com/dgrieser/nickpit/internal/model"
 	fjscm "github.com/dgrieser/nickpit/internal/scm/forgejo"
 	glscm "github.com/dgrieser/nickpit/internal/scm/gitlab"
 	"github.com/dgrieser/nickpit/internal/toollimits"
 	"github.com/dgrieser/nickpit/mappings"
-	"gopkg.in/yaml.v3"
 )
 
 const (
@@ -316,111 +319,7 @@ var defaultProviders = []defaultProvider{
 		provider: Provider{ //nolint:gosec // G101: a reference to an environment variable, not a credential
 			BaseURL: "https://llm.aihosting.mittwald.de/v1",
 			APIKey:  "$MITTWALD_LLM_API_KEY",
-			// What is known about the models of this provider: the capabilities,
-			// so the serving stack is not re-probed on every fresh cache, and
-			// the request settings per reasoning effort. Choosing a model and
-			// an effort is enough, the settings follow; the profile itself sets
-			// none of them for that reason. The values are the ones the
-			// mittwald documentation gives for each model.
-			Models: []ModelCapabilities{
-				{
-					Model:      "DeepSeek-V4.1-Flash-1017",
-					Compatible: true,
-					Response:   true,
-					Reasoning: ReasoningCapabilities{
-						Traces: true,
-						// The endpoint also takes "medium" and "minimal", but
-						// serves them as "high" and "low": listing them would
-						// make the effort fallback repeat the same request.
-						// "none" turns thinking off, but the model then
-						// garbles the model check's bare "Reply exactly with
-						// ..." prompt, so the check does not pass it.
-						Efforts: []string{"high", "low"},
-					},
-					Tools:           true,
-					JSONSchema:      new(true),
-					JSONResponse:    new(true),
-					ToolsJSONSchema: new(false),
-					DefaultEffort:   "high",
-					Settings: []KnownSettings{
-						{
-							Temperature: new(1.0),
-							TopP:        new(1.0),
-						},
-					},
-				},
-				{
-					Model:      "Qwen3.8-27B-NVFP4",
-					Compatible: true,
-					Response:   true,
-					Reasoning: ReasoningCapabilities{
-						Traces:  true,
-						Efforts: []string{"xhigh", "high", "medium", "low", "none"},
-					},
-					Tools:           true,
-					JSONSchema:      new(true),
-					JSONResponse:    new(true),
-					ToolsJSONSchema: new(false),
-					DefaultEffort:   "xhigh",
-					Settings: []KnownSettings{
-						{
-							Efforts:           []string{"xhigh", "high", "medium", "low"},
-							Temperature:       new(1.0),
-							TopP:              new(0.95),
-							TopK:              new(20),
-							MinP:              new(0.0),
-							PresencePenalty:   new(0.0),
-							RepetitionPenalty: new(1.0),
-						},
-						{
-							// Thinking off. Only enable_thinking turns it off;
-							// the server defaults are the thinking-mode values.
-							Efforts:           []string{"none"},
-							Temperature:       new(0.7),
-							TopP:              new(0.8),
-							TopK:              new(20),
-							MinP:              new(0.0),
-							PresencePenalty:   new(1.5),
-							RepetitionPenalty: new(1.0),
-							ExtraBody: map[string]any{
-								"chat_template_kwargs": map[string]any{
-									"enable_thinking": false,
-								},
-							},
-						},
-					},
-				},
-				{
-					Model:      "Qwen3.6-35B-A3B-FP8",
-					Compatible: true,
-					Response:   true,
-					Reasoning: ReasoningCapabilities{
-						Traces:  false,
-						Efforts: []string{"none"},
-					},
-					Tools:           true,
-					JSONSchema:      new(true),
-					JSONResponse:    new(true),
-					ToolsJSONSchema: new(false),
-					DefaultEffort:   "none",
-					Settings: []KnownSettings{
-						{
-							Efforts:           []string{"none"},
-							Temperature:       new(0.7),
-							TopP:              new(1.0),
-							TopK:              new(40),
-							MinP:              new(0.0),
-							PresencePenalty:   new(2.0),
-							RepetitionPenalty: new(1.0),
-							ExtraBody: map[string]any{
-								"chat_template_kwargs": map[string]any{
-									"enable_thinking": false,
-								},
-							},
-						},
-					},
-				},
-			},
+			Models:  mittwaldModels(),
 		},
 	},
 	{
@@ -1476,12 +1375,16 @@ func normalizeProfile(profile Profile) (Profile, error) {
 	if profile.Model == "" {
 		return profile, ErrNoModel
 	}
-	if profile.BaseURL == "" {
+	if model.NormalizeBaseURL(profile.BaseURL) == "" {
 		return profile, ErrNoBaseURL
 	}
-	// A small model on the profile's provider has the endpoint checked above.
-	// One on a provider of its own needs that provider's.
-	if profile.Small.own.bound && profile.Small.own.BaseURL == "" && profile.Small.BaseURL == "" {
+	if profile.Small.BaseURL != "" {
+		smallEndpoint = profile.Small.BaseURL
+	}
+	if model.NormalizeBaseURL(smallEndpoint) == "" {
+		if !profile.Small.own.bound {
+			return profile, ErrNoSmallBaseURL
+		}
 		return profile, fmt.Errorf("%w (small.provider %q)", ErrNoSmallBaseURL, profile.Small.Provider)
 	}
 	return profile, nil
@@ -1716,4 +1619,62 @@ func mappingValue(node *yaml.Node, key string) *yaml.Node {
 		}
 	}
 	return nil
+}
+
+// mittwaldModels maps the shared catalog to the profile's YAML representation.
+func mittwaldModels() []ModelCapabilities {
+	preset, _ := ai.LookupPreset("mittwald")
+	var models []ModelCapabilities
+	for _, m := range preset.Models {
+		c := ModelCapabilities{Model: m.ID, Compatible: true, Response: true, Tools: m.Caps.Tools, JSONSchema: new(m.Caps.JSONSchema), JSONResponse: new(m.Caps.JSONMode), ToolsJSONSchema: new(m.Caps.ToolsJSONSchema), Reasoning: ReasoningCapabilities{Traces: m.Caps.Reasoning, Efforts: m.Efforts}, DefaultEffort: m.Params.ReasoningEffort}
+		if c.DefaultEffort == "" && len(m.Efforts) > 0 {
+			c.DefaultEffort = m.Efforts[0]
+		}
+		var base []string
+		var overrides []KnownSettings
+		for _, e := range m.Efforts {
+			if params, ok := m.ByEffort[e]; ok {
+				overrides = append(overrides, KnownSettings{Efforts: []string{e}, ModelSettings: profileSettings(m.Params.With(ai.Tuning{Params: params}))})
+			} else {
+				base = append(base, e)
+			}
+		}
+		if len(base) > 1 && len(overrides) == 0 {
+			base = nil
+		}
+		c.Settings = append([]KnownSettings{{Efforts: base, ModelSettings: profileSettings(m.Params)}}, overrides...)
+		models = append(models, c)
+	}
+	return models
+}
+
+func profileSettings(p ai.Params) ModelSettings {
+	s := ModelSettings{Temperature: p.Temperature}
+	for k, v := range p.Extra {
+		switch k {
+		case "top_k":
+			if i, ok := v.(int); ok {
+				s.TopK = &i
+			}
+		case "top_p", "min_p", "presence_penalty", "repetition_penalty":
+			if f, ok := v.(float64); ok {
+				switch k {
+				case "top_p":
+					s.TopP = &f
+				case "min_p":
+					s.MinP = &f
+				case "presence_penalty":
+					s.PresencePenalty = &f
+				case "repetition_penalty":
+					s.RepetitionPenalty = &f
+				}
+			}
+		default:
+			if s.ExtraBody == nil {
+				s.ExtraBody = map[string]any{}
+			}
+			s.ExtraBody[k] = v
+		}
+	}
+	return s
 }

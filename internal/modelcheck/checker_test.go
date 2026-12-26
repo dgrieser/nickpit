@@ -693,6 +693,119 @@ func TestCheckerRequiresToolSequence(t *testing.T) {
 	}
 }
 
+func TestToolProbesNormalizeArguments(t *testing.T) {
+	for _, probe := range []struct {
+		name  string
+		run   func(*Checker, context.Context, string) ProbeResult
+		final string
+	}{
+		{"tools", (*Checker).toolsProbe, finalSentinel},
+		{"tools with schema", (*Checker).toolsJSONSchemaProbe, validJSONProbeResponse},
+	} {
+		t.Run(probe.name+"/null lists root", func(t *testing.T) {
+			client := &scriptedClient{responses: []scriptedResponse{
+				{resp: &llm.ReviewResponse{ToolCalls: []llm.ToolCall{
+					{ID: "root", Name: "list_files", Arguments: " null "},
+					{ID: "same", Name: "list_files", Arguments: "{}"},
+				}}},
+				{resp: &llm.ReviewResponse{RawResponse: probe.final}},
+			}}
+			result := probe.run(New(client, config.Profile{Model: "model"}), t.Context(), "high")
+			if result.Status != StatusOK || len(client.reqs) != 2 {
+				t.Fatalf("probe = %+v, requests = %d", result, len(client.reqs))
+			}
+			messages := client.reqs[1].Messages
+			if len(messages) != 4 || len(messages[2].ToolCalls) != 1 || messages[2].ToolCalls[0].Arguments != "{}" || messages[3].ToolCallID != "root" {
+				t.Fatalf("expected one root listing with empty arguments, got %+v", messages)
+			}
+		})
+		t.Run(probe.name+"/equivalent calls", func(t *testing.T) {
+			client := &scriptedClient{responses: []scriptedResponse{
+				{resp: &llm.ReviewResponse{ToolCalls: []llm.ToolCall{
+					{ID: "  ", Name: "list_files", Arguments: `{"depth":2.0}`},
+					{ID: "first", Name: "list_files", Arguments: `{"depth":2}`},
+					{ID: "second", Name: "list_files", Arguments: `{"depth":20e-1}`},
+					{ID: "third", Name: "list_files", Arguments: `{"DEPTH":2.0}`},
+				}}},
+				{resp: &llm.ReviewResponse{RawResponse: probe.final}},
+			}}
+			result := probe.run(New(client, config.Profile{Model: "model"}), t.Context(), "high")
+			if result.Status != StatusOK || len(client.reqs) != 2 {
+				t.Fatalf("probe = %+v, requests = %d", result, len(client.reqs))
+			}
+			messages := client.reqs[1].Messages
+			if len(messages) != 4 || len(messages[2].ToolCalls) != 1 || messages[3].Role != "tool" || messages[3].ToolCallID != "first" {
+				t.Fatalf("expected one assistant call and matching tool result, got %+v", messages)
+			}
+			if call := messages[2].ToolCalls[0]; call.ID != "first" || call.Arguments != `{"depth":2}` {
+				t.Fatalf("expected first normalized call, got %+v", call)
+			}
+		})
+		t.Run(probe.name+"/no usable ID", func(t *testing.T) {
+			client := &scriptedClient{responses: []scriptedResponse{
+				{resp: &llm.ReviewResponse{ToolCalls: []llm.ToolCall{
+					{Name: "list_files", Arguments: `{"depth":2.0}`},
+					{ID: " ", Name: "list_files", Arguments: `{"depth":2}`},
+				}}},
+				{resp: &llm.ReviewResponse{RawResponse: probe.final}},
+			}}
+			result := probe.run(New(client, config.Profile{Model: "model"}), t.Context(), "high")
+			if result.Status != StatusFailed || !strings.Contains(result.Error, "missing tool call ID") || len(client.reqs) != 1 {
+				t.Fatalf("probe = %+v, requests = %d", result, len(client.reqs))
+			}
+		})
+		t.Run(probe.name+"/different calls", func(t *testing.T) {
+			client := &scriptedClient{responses: []scriptedResponse{
+				{resp: &llm.ReviewResponse{ToolCalls: []llm.ToolCall{
+					{ID: "first", Name: "list_files", Arguments: `{"depth":2.0}`},
+					{ID: "second", Name: "list_files", Arguments: `{"depth":3}`},
+				}}},
+				{resp: &llm.ReviewResponse{RawResponse: probe.final}},
+			}}
+			result := probe.run(New(client, config.Profile{Model: "model"}), t.Context(), "high")
+			if result.Status != StatusFailed || result.Error != "list_files called more than once" {
+				t.Fatalf("expected distinct requests to fail the probe, got %+v", result)
+			}
+		})
+		for _, tc := range []struct {
+			args string
+			want Status
+		}{
+			{`{"depth":2.0}`, StatusOK},
+			{`{"DEPTH":20e-1}`, StatusOK},
+			{`{"depth":2.0000000000000001}`, StatusFailed},
+			{`{"depth":9223372036854775808}`, StatusFailed},
+			{`{"depth":"2"}`, StatusFailed},
+			{`[1] {"depth":2}`, StatusFailed},
+			{`[{}]`, StatusFailed},
+			{`{"depth":2.0} {}`, StatusFailed},
+			{`{"path":"","PATH":"internal"}`, StatusFailed},
+			{`{"PATH":"internal","path":""}`, StatusFailed},
+			{`{"depth":"bad","depth":2}`, StatusFailed},
+			{`{"depth":2,"de\u0070th":3}`, StatusFailed},
+			{`{"Depth":2,"DEPTH":3}`, StatusFailed},
+		} {
+			t.Run(probe.name+"/"+tc.args, func(t *testing.T) {
+				client := &scriptedClient{responses: []scriptedResponse{
+					{resp: &llm.ReviewResponse{ToolCalls: []llm.ToolCall{{ID: "call_list", Name: "list_files", Arguments: tc.args}}}},
+					{resp: &llm.ReviewResponse{RawResponse: probe.final}},
+				}}
+				result := probe.run(New(client, config.Profile{Model: "model"}), t.Context(), "high")
+				if result.Status != tc.want {
+					t.Fatalf("status = %v, want %v (error = %q)", result.Status, tc.want, result.Error)
+				}
+				if tc.want == StatusOK {
+					messages := client.reqs[1].Messages
+					calls := messages[len(messages)-2].ToolCalls
+					if len(calls) != 1 || !strings.EqualFold(calls[0].Arguments, `{"depth":2}`) {
+						t.Fatalf("expected integer depth in tool history, got %+v", calls)
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestToolDefinitionsCanSelectListFilesOnly(t *testing.T) {
 	definitions, err := toolcatalog.Definitions("list_files")
 	if err != nil {
