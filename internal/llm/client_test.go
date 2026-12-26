@@ -860,12 +860,14 @@ func TestClientReviewRetriesPromptTooLong400OnceWithTrimmedPayload(t *testing.T)
 		`{"error":{"code":"context_length_exceeded","message":"Bad request"}}`,
 		`{"error":[{"code":"context_length_exceeded"}]}`,
 		`{"msg":"Bad request","error":"context_length_exceeded"}`,
+		`{"msg":"Bad request","error":"context_length_exceeded: reduce the number of tokens"}`,
 		`{"msg":"Bad request","error":"prompt too long"}`,
 		`{"errors":[{"message":"prompt too long","input":"private"}]}`,
 		`{"errors":{"messages":["Prompt is too long"]}}`,
 		`{"errors":{"prompt":["Prompt is too long"]}}`,
 		`{"errors":{"input":["Input is too long"]}}`,
 		`{"errors":{"input":["context_length_exceeded"]}}`,
+		`{"errors":{"input":["context_length_exceeded: reduce the number of tokens"]}}`,
 		`{"errors":{"input":["Maximum context length exceeded"]}}`,
 		`{"errors":{"input":["Prompt is too long"]}}`,
 		`{"errors":{"input":["Prompt too long"]}}`,
@@ -1251,6 +1253,8 @@ func TestClientReviewHonorsResetInMasked429Error(t *testing.T) {
 		`{"error":{"message":"Too many requests","retry_at":1779128310}}`,
 		`{"msg":"Too many requests","retryAfter":"2026-05-18T18:18:30Z"}`,
 		`{"error":{"message":"Too many requests","retryAfter":1779128310}}`,
+		`{"msg":"Too many requests","rate_limit_reset":"2026-05-18T18:18:30Z"}`,
+		`{"error":{"message":"Too many requests","rate_limit_reset":1779128310}}`,
 	} {
 		t.Run(body, func(t *testing.T) {
 			testRateLimitWaitBudget(t, body)
@@ -4247,6 +4251,9 @@ func TestClientReviewContinuesAfterRejectedOriginalReasoningEffort(t *testing.T)
 	})
 	t.Run("invalid reasoning value before colon", func(t *testing.T) {
 		testRejectedOriginalEffort(t, http.StatusUnprocessableEntity, `{"msg":"Bad request","error":"Invalid reasoning value: high"}`)
+	})
+	t.Run("invalid reasoning before colon", func(t *testing.T) {
+		testRejectedOriginalEffort(t, http.StatusUnprocessableEntity, `{"msg":"Bad request","error":"Invalid reasoning: high"}`)
 	})
 	t.Run("quoted reasoning parameter in scalar error", func(t *testing.T) {
 		testRejectedOriginalEffort(t, http.StatusUnprocessableEntity, `{"msg":"Bad request","error":"Invalid value for 'reasoning': high"}`)
