@@ -862,6 +862,7 @@ func TestClientReviewRetriesPromptTooLong400OnceWithTrimmedPayload(t *testing.T)
 		`{"msg":"Bad request","error":"context_length_exceeded"}`,
 		`{"msg":"Bad request","error":"prompt too long"}`,
 		`{"errors":[{"message":"prompt too long","input":"private"}]}`,
+		`{"errors":{"messages":["Prompt is too long"]}}`,
 		`{"code":"context_length_exceeded","message":"Bad request"}`,
 		`{"error":{"type":"context_length_exceeded"}}`,
 		`{"type":"context_length_exceeded"}`,
@@ -4201,6 +4202,9 @@ func TestClientReviewContinuesAfterRejectedOriginalReasoningEffort(t *testing.T)
 	t.Run("field validation errors", func(t *testing.T) {
 		testRejectedOriginalEffort(t, http.StatusUnprocessableEntity, `{"errors":{"reasoning_effort":["Invalid value"]}}`)
 	})
+	t.Run("unknown effort variant in scalar error", func(t *testing.T) {
+		testRejectedOriginalEffort(t, http.StatusUnprocessableEntity, `{"msg":"Bad request","error":"unknown variant \"high\""}`)
+	})
 	t.Run("top-level location", func(t *testing.T) {
 		testRejectedOriginalEffort(t, http.StatusUnprocessableEntity, `{"loc":["body","reasoning_effort"],"msg":"invalid value","input":"private"}`)
 	})
@@ -4555,6 +4559,8 @@ func TestClientReviewKeepsFinishedResponseWithTruncatedTrailer(t *testing.T) {
 	for _, tt := range []struct{ name, trailer string }{
 		{"usage", `data: {"choices":[],"usage":{"total_tokens":`},
 		{"model after usage", `data: {"choices":[],"usage":{"total_tokens":4},"model":"cut`},
+		{"created after usage", `data: {"choices":[],"usage":{"total_tokens":4},"created":1734`},
+		{"model before usage", `data: {"choices":[],"model":"cut`},
 		{"done marker", "data: [DON"},
 		{"partial usage key", `data: {"choices":[],"usag`},
 	} {
