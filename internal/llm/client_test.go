@@ -1230,6 +1230,27 @@ func TestRetrierBackoffFloorsRelative429Hint(t *testing.T) {
 	}
 }
 
+func TestClientReviewHonorsResetInMasked429Error(t *testing.T) {
+	var attempts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if attempts.Add(1) == 1 {
+			http.Error(w, `{"msg":"Too many requests","error":"Try again at 2026-05-18 18:18:30 UTC."}`, http.StatusTooManyRequests)
+			return
+		}
+		writeValidReviewSSE(t, w)
+	}))
+	defer server.Close()
+	client := NewOpenAIClient(server.URL, "token", "model")
+	client.retrier.now = func() time.Time { return time.Date(2026, 5, 18, 18, 18, 0, 0, time.UTC) }
+	client.retrier.InitialBackoff = time.Millisecond
+	client.retrier.MaxBackoff = time.Millisecond
+	client.retrier.MaxTotalRateLimitWait = time.Second
+	_, err := client.Review(t.Context(), &ReviewRequest{UserContent: "user"})
+	if err == nil || !strings.Contains(err.Error(), "rate limit wait budget") || attempts.Load() != 1 {
+		t.Fatalf("expected the 30s reset to exceed the wait budget, attempts=%d err=%v", attempts.Load(), err)
+	}
+}
+
 func TestRetrierBackoffUses429MessageResetTimeWithinCap(t *testing.T) {
 	retrier := NewRetrier()
 	stubJitter(retrier)
@@ -4174,6 +4195,12 @@ func TestClientReviewContinuesAfterRejectedOriginalReasoningEffort(t *testing.T)
 	t.Run("error parameter", func(t *testing.T) {
 		testRejectedOriginalEffort(t, http.StatusBadRequest, `{"error":{"param":"reasoning_effort","message":"unsupported","input":"private"}}`)
 	})
+	t.Run("effort in scalar error", func(t *testing.T) {
+		testRejectedOriginalEffort(t, http.StatusBadRequest, `{"msg":"Bad request","error":"Unsupported reasoning_effort value"}`)
+	})
+	t.Run("field validation errors", func(t *testing.T) {
+		testRejectedOriginalEffort(t, http.StatusUnprocessableEntity, `{"errors":{"reasoning_effort":["Invalid value"]}}`)
+	})
 	t.Run("top-level location", func(t *testing.T) {
 		testRejectedOriginalEffort(t, http.StatusUnprocessableEntity, `{"loc":["body","reasoning_effort"],"msg":"invalid value","input":"private"}`)
 	})
@@ -4527,6 +4554,7 @@ func TestClientReviewKeepsFinishedResponseWithTruncatedTrailer(t *testing.T) {
 	const finished = `data: {"choices":[{"delta":{"content":"finished"},"finish_reason":"stop"}]}` + "\n\n"
 	for _, tt := range []struct{ name, trailer string }{
 		{"usage", `data: {"choices":[],"usage":{"total_tokens":`},
+		{"model after usage", `data: {"choices":[],"usage":{"total_tokens":4},"model":"cut`},
 		{"done marker", "data: [DON"},
 		{"partial usage key", `data: {"choices":[],"usag`},
 	} {
