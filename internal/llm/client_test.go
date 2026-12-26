@@ -864,6 +864,7 @@ func TestClientReviewRetriesPromptTooLong400OnceWithTrimmedPayload(t *testing.T)
 		`{"errors":[{"message":"prompt too long","input":"private"}]}`,
 		`{"errors":{"messages":["Prompt is too long"]}}`,
 		`{"errors":{"prompt":["Prompt is too long"]}}`,
+		`{"errors":{"input":["Input is too long"]}}`,
 		`{"code":"context_length_exceeded","message":"Bad request"}`,
 		`{"error":{"type":"context_length_exceeded"}}`,
 		`{"type":"context_length_exceeded"}`,
@@ -1237,6 +1238,8 @@ func TestClientReviewHonorsResetInMasked429Error(t *testing.T) {
 		`{"msg":"Too many requests","error":"Try again at 2026-05-18 18:18:30 UTC."}`,
 		`{"msg":"Too many requests","reset_at":"2026-05-18T18:18:30Z"}`,
 		`{"error":{"message":"Too many requests","reset_at":1779128310}}`,
+		`{"msg":"Too many requests","retry_after":"2026-05-18T18:18:30Z"}`,
+		`{"error":{"message":"Too many requests","retry_after":1779128310}}`,
 	} {
 		t.Run(body, func(t *testing.T) {
 			testRateLimitWaitBudget(t, body)
@@ -4222,6 +4225,9 @@ func TestClientReviewContinuesAfterRejectedOriginalReasoningEffort(t *testing.T)
 	t.Run("parameter validation in scalar error", func(t *testing.T) {
 		testRejectedOriginalEffort(t, http.StatusUnprocessableEntity, `{"msg":"Bad request","error":"Failed to validate 1 parameters"}`)
 	})
+	t.Run("unsupported reasoning in scalar error", func(t *testing.T) {
+		testRejectedOriginalEffort(t, http.StatusUnprocessableEntity, `{"msg":"Bad request","error":"Reasoning is not supported"}`)
+	})
 	t.Run("top-level location", func(t *testing.T) {
 		testRejectedOriginalEffort(t, http.StatusUnprocessableEntity, `{"loc":["body","reasoning_effort"],"msg":"invalid value","input":"private"}`)
 	})
@@ -4579,6 +4585,7 @@ func TestClientReviewKeepsFinishedResponseWithTruncatedTrailer(t *testing.T) {
 		{"created after usage", `data: {"choices":[],"usage":{"total_tokens":4},"created":1734`},
 		{"model before usage", `data: {"choices":[],"model":"cut`},
 		{"model before choices", `data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1734,"model":"cut`},
+		{"partial null fingerprint", `data: {"choices":[],"usage":{"total_tokens":4},"system_fingerprint":nu`},
 		{"done marker", "data: [DON"},
 		{"partial usage key", `data: {"choices":[],"usag`},
 	} {
