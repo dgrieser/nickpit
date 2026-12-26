@@ -8,7 +8,7 @@ require (
 	github.com/charmbracelet/glamour v0.10.0
 	github.com/google/uuid v1.6.0
 	github.com/ije/esbuild-internal v0.28.1
-	github.com/mittwald/cli-kit v0.17.19
+	github.com/mittwald/cli-kit v0.17.20
 	github.com/odvcencio/gotreesitter v0.52.0
 	github.com/spf13/cobra v1.10.2
 	golang.org/x/mod v0.42.0

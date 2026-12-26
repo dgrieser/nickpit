@@ -863,6 +863,7 @@ func TestClientReviewRetriesPromptTooLong400OnceWithTrimmedPayload(t *testing.T)
 		`{"msg":"Bad request","error":"prompt too long"}`,
 		`{"errors":[{"message":"prompt too long","input":"private"}]}`,
 		`{"errors":{"messages":["Prompt is too long"]}}`,
+		`{"errors":{"prompt":["Prompt is too long"]}}`,
 		`{"code":"context_length_exceeded","message":"Bad request"}`,
 		`{"error":{"type":"context_length_exceeded"}}`,
 		`{"type":"context_length_exceeded"}`,
@@ -1232,10 +1233,23 @@ func TestRetrierBackoffFloorsRelative429Hint(t *testing.T) {
 }
 
 func TestClientReviewHonorsResetInMasked429Error(t *testing.T) {
+	for _, body := range []string{
+		`{"msg":"Too many requests","error":"Try again at 2026-05-18 18:18:30 UTC."}`,
+		`{"msg":"Too many requests","reset_at":"2026-05-18T18:18:30Z"}`,
+		`{"error":{"message":"Too many requests","reset_at":1779128310}}`,
+	} {
+		t.Run(body, func(t *testing.T) {
+			testRateLimitWaitBudget(t, body)
+		})
+	}
+}
+
+func testRateLimitWaitBudget(t *testing.T, body string) {
+	t.Helper()
 	var attempts atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		if attempts.Add(1) == 1 {
-			http.Error(w, `{"msg":"Too many requests","error":"Try again at 2026-05-18 18:18:30 UTC."}`, http.StatusTooManyRequests)
+			http.Error(w, body, http.StatusTooManyRequests)
 			return
 		}
 		writeValidReviewSSE(t, w)
@@ -4205,6 +4219,9 @@ func TestClientReviewContinuesAfterRejectedOriginalReasoningEffort(t *testing.T)
 	t.Run("unknown effort variant in scalar error", func(t *testing.T) {
 		testRejectedOriginalEffort(t, http.StatusUnprocessableEntity, `{"msg":"Bad request","error":"unknown variant \"high\""}`)
 	})
+	t.Run("parameter validation in scalar error", func(t *testing.T) {
+		testRejectedOriginalEffort(t, http.StatusUnprocessableEntity, `{"msg":"Bad request","error":"Failed to validate 1 parameters"}`)
+	})
 	t.Run("top-level location", func(t *testing.T) {
 		testRejectedOriginalEffort(t, http.StatusUnprocessableEntity, `{"loc":["body","reasoning_effort"],"msg":"invalid value","input":"private"}`)
 	})
@@ -4561,6 +4578,7 @@ func TestClientReviewKeepsFinishedResponseWithTruncatedTrailer(t *testing.T) {
 		{"model after usage", `data: {"choices":[],"usage":{"total_tokens":4},"model":"cut`},
 		{"created after usage", `data: {"choices":[],"usage":{"total_tokens":4},"created":1734`},
 		{"model before usage", `data: {"choices":[],"model":"cut`},
+		{"model before choices", `data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1734,"model":"cut`},
 		{"done marker", "data: [DON"},
 		{"partial usage key", `data: {"choices":[],"usag`},
 	} {
