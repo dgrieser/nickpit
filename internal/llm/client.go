@@ -2,30 +2,34 @@ package llm
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"html"
 	"io"
 	"maps"
+	"math/big"
 	"net"
 	"net/http"
 	"net/url"
 	"regexp"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/mittwald/cli-kit/ai"
+	"github.com/mittwald/cli-kit/ai/openai"
+
 	"github.com/dgrieser/nickpit/internal/logging"
 	"github.com/dgrieser/nickpit/internal/model"
 	"github.com/dgrieser/nickpit/prompts"
-	"github.com/google/uuid"
-	openai "github.com/sashabaranov/go-openai"
 )
 
 var ErrInvalidJSON = errors.New("model returned invalid JSON")
@@ -48,7 +52,7 @@ const reasoningBudgetExhaustedMessage = "llm: model exhausted token budget durin
 // streams, not slow ones. Expiry surfaces as a retryable stream read error.
 const defaultIdleStreamTimeout = 5 * time.Minute
 
-var reasoningEffortFallbackOrder = []string{"max", "xhigh", "high", "medium", "low", "minimal", "none", "off"}
+var reasoningEffortFallbackOrder = ai.Efforts()
 
 // InvalidResponseError describes a model response that could not be parsed,
 // that parsed but is missing required fields, or that parsed but failed a
@@ -92,7 +96,7 @@ type OpenAIClient struct {
 	baseURL         string
 	model           string
 	httpClient      *http.Client
-	sdkClient       *openai.Client
+	endpoint        *ai.Endpoint
 	retrier         *Retrier
 	logger          *logging.Logger
 	transport       *capturingTransport
@@ -116,13 +120,6 @@ const (
 	SchemaKindJSON       SchemaKind = "json"
 	SchemaKindText       SchemaKind = "text"
 )
-
-// ReasoningSink receives streaming reasoning content from collectStream.
-// All methods must be nil-safe.
-type ReasoningSink interface {
-	Append(delta string)
-	End()
-}
 
 // ResponseConstraints narrows what values are acceptable in a parsed agent response.
 type ResponseConstraints struct {
@@ -242,7 +239,12 @@ type capture struct {
 	body   []byte
 }
 
-type extraBodyContextKey struct{}
+// JSON error envelopes can echo the entire prompt, including when a read
+// limit cuts the response short and the body is no longer valid JSON.
+func (c *capture) hasJSONBody() bool {
+	raw := bytes.TrimSpace(bytes.TrimPrefix(bytes.TrimSpace(c.body), []byte("\uFEFF")))
+	return len(raw) > 0 && (raw[0] == '{' || raw[0] == '[' || raw[0] == '"')
+}
 
 type captureSlot struct {
 	mu  sync.Mutex
@@ -463,19 +465,22 @@ func NewOpenAIClient(baseURL, apiKey, modelName string) *OpenAIClient {
 	}
 	transport := &capturingTransport{base: base}
 	httpClient := &http.Client{
-		Transport: transport,
+		Transport:     transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 
-	config := openai.DefaultConfig(apiKey)
-	config.BaseURL = model.NormalizeBaseURL(baseURL)
-	config.HTTPClient = httpClient
-	config.EmptyMessagesLimit = 100000
-
+	// cli-kit defaults an empty URL to OpenAI. Never send another provider's
+	// credentials or review content to an implicit destination.
+	baseURL = model.NormalizeBaseURL(baseURL)
+	var endpoint *ai.Endpoint
+	if baseURL != "" {
+		endpoint = ai.NewOpenAI(ai.Config{APIKey: apiKey, BaseURL: baseURL, HTTPClient: httpClient})
+	}
 	return &OpenAIClient{
-		baseURL:    model.NormalizeBaseURL(baseURL),
+		baseURL:    baseURL,
 		model:      modelName,
 		httpClient: httpClient,
-		sdkClient:  openai.NewClientWithConfig(config),
+		endpoint:   endpoint,
 		retrier:    NewRetrier(),
 		transport:  transport,
 	}
@@ -518,138 +523,10 @@ func LowerReasoningEfforts(effort string) []string {
 }
 
 func requestPayloadForLog(payload openai.ChatCompletionRequest, extraBody map[string]any) (json.RawMessage, error) {
-	return serializedRequestPayload(payload, redactExtraBodyForLog(extraBody))
+	return payload.Encode(redactExtraBodyForLog(extraBody))
 }
 
-func serializedRequestPayload(payload openai.ChatCompletionRequest, extraBody map[string]any) (json.RawMessage, error) {
-	data, err := json.Marshal(payload)
-	if err != nil {
-		return nil, err
-	}
-	return mergeOrderedJSONObject(data, extraBody)
-}
-
-const requestContentOmitted = "[Content omitted to fit request byte limit.]"
-
-// trimSerializedRequestToBytes shrinks message content without changing the
-// message/tool-call structure providers validate. Bulky tool results and older
-// turns go first; the latest user message and system prompt retain more
-// headroom and are trimmed only when necessary.
-func trimSerializedRequestToBytes(payload openai.ChatCompletionRequest, extraBody map[string]any, maxBytes int) (openai.ChatCompletionRequest, int, int, bool, error) {
-	serialized, err := serializedRequestPayload(payload, extraBody)
-	if err != nil {
-		return payload, 0, 0, false, err
-	}
-	before := len(serialized)
-	if maxBytes <= 0 || before <= maxBytes {
-		return payload, before, before, false, nil
-	}
-
-	trimmed := payload
-	trimmed.Messages = append([]openai.ChatCompletionMessage(nil), payload.Messages...)
-	latestUser := -1
-	for i := range slices.Backward(trimmed.Messages) {
-		if trimmed.Messages[i].Role == openai.ChatMessageRoleUser {
-			latestUser = i
-			break
-		}
-	}
-
-	current := before
-	for current > maxBytes {
-		index, minimum := requestTrimCandidate(trimmed.Messages, latestUser)
-		if index < 0 {
-			break
-		}
-		content := trimmed.Messages[index].Content
-		reduction := max(current-maxBytes+256, len(content)/4)
-		target := max(len(content)-reduction, minimum)
-		compacted := compactRequestContent(content, target)
-		if compacted == content {
-			break
-		}
-		trimmed.Messages[index].Content = compacted
-		serialized, err = serializedRequestPayload(trimmed, extraBody)
-		if err != nil {
-			return payload, before, current, false, err
-		}
-		next := len(serialized)
-		if next >= current {
-			break
-		}
-		current = next
-	}
-	return trimmed, before, current, current < before, nil
-}
-
-func requestTrimCandidate(messages []openai.ChatCompletionMessage, latestUser int) (int, int) {
-	bestIndex := -1
-	bestPriority := 5
-	bestReducible := 0
-	bestMinimum := 0
-	for i, msg := range messages {
-		minimum := len(requestContentOmitted)
-		priority := 1
-		switch {
-		case msg.Role == openai.ChatMessageRoleTool:
-			priority = 0
-		case msg.Role == openai.ChatMessageRoleSystem:
-			priority = 3
-			minimum = 256
-		case i == latestUser:
-			priority = 2
-			minimum = 256
-		}
-		reducible := len(msg.Content) - minimum
-		if reducible <= 0 {
-			continue
-		}
-		if priority < bestPriority || priority == bestPriority && reducible > bestReducible {
-			bestIndex = i
-			bestPriority = priority
-			bestReducible = reducible
-			bestMinimum = minimum
-		}
-	}
-	return bestIndex, bestMinimum
-}
-
-func compactRequestContent(content string, maxBytes int) string {
-	if len(content) <= maxBytes {
-		return content
-	}
-	if maxBytes <= len(requestContentOmitted) {
-		return requestContentOmitted
-	}
-	remaining := maxBytes - len(requestContentOmitted) - 2
-	headBytes := remaining / 2
-	tailBytes := remaining - headBytes
-	head := utf8Prefix(content, headBytes)
-	tail := utf8Suffix(content, tailBytes)
-	return head + "\n" + requestContentOmitted + "\n" + tail
-}
-
-func utf8Prefix(value string, maxBytes int) string {
-	if maxBytes >= len(value) {
-		return value
-	}
-	end := max(maxBytes, 0)
-	for end > 0 && value[end]&0xc0 == 0x80 {
-		end--
-	}
-	return value[:end]
-}
-
-func utf8Suffix(value string, maxBytes int) string {
-	if maxBytes >= len(value) {
-		return value
-	}
-	start := len(value) - max(maxBytes, 0)
-	for start < len(value) && value[start]&0xc0 == 0x80 {
-		start++
-	}
-	return value[start:]
-}
+const requestContentOmitted = ai.RequestContentOmitted
 
 // sensitiveExtraBodyKeyFragments marks extra_body keys whose values must not
 // appear in logs. Matching is case-insensitive on key substrings; the keys
@@ -698,97 +575,6 @@ func sensitiveExtraBodyKey(key string) bool {
 		}
 	}
 	return false
-}
-
-func mergeOrderedJSONObject(base []byte, extra map[string]any) (json.RawMessage, error) {
-	if len(extra) == 0 {
-		return json.RawMessage(base), nil
-	}
-
-	decoder := json.NewDecoder(bytes.NewReader(base))
-	start, err := decoder.Token()
-	if err != nil {
-		return nil, err
-	}
-	if start != json.Delim('{') {
-		return nil, fmt.Errorf("request payload is not a JSON object")
-	}
-
-	keys := []string{}
-	fields := map[string]json.RawMessage{}
-	for decoder.More() {
-		keyToken, err := decoder.Token()
-		if err != nil {
-			return nil, err
-		}
-		key, ok := keyToken.(string)
-		if !ok {
-			return nil, fmt.Errorf("request payload key %v is not a string", keyToken)
-		}
-		var raw json.RawMessage
-		if err := decoder.Decode(&raw); err != nil {
-			return nil, err
-		}
-		keys = append(keys, key)
-		fields[key] = raw
-	}
-	end, err := decoder.Token()
-	if err != nil {
-		return nil, err
-	}
-	if end != json.Delim('}') {
-		return nil, fmt.Errorf("request payload ended with %v", end)
-	}
-
-	extraFields := make(map[string]json.RawMessage, len(extra))
-	for key, value := range extra {
-		raw, err := json.Marshal(value)
-		if err != nil {
-			return nil, err
-		}
-		extraFields[key] = raw
-	}
-	newKeys := make([]string, 0, len(extraFields))
-	for key, raw := range extraFields {
-		if _, exists := fields[key]; !exists {
-			newKeys = append(newKeys, key)
-		}
-		fields[key] = raw
-	}
-	sort.Strings(newKeys)
-	keys = append(keys, newKeys...)
-
-	var out bytes.Buffer
-	out.WriteByte('{')
-	for i, key := range keys {
-		if i > 0 {
-			out.WriteByte(',')
-		}
-		encodedKey, err := json.Marshal(key)
-		if err != nil {
-			return nil, err
-		}
-		out.Write(encodedKey)
-		out.WriteByte(':')
-		out.Write(fields[key])
-	}
-	out.WriteByte('}')
-	if !json.Valid(out.Bytes()) {
-		return nil, fmt.Errorf("merged request payload is invalid JSON")
-	}
-	return json.RawMessage(out.Bytes()), nil
-}
-
-func contextWithExtraBody(ctx context.Context, extraBody map[string]any) context.Context {
-	if len(extraBody) == 0 {
-		return ctx
-	}
-	return context.WithValue(ctx, extraBodyContextKey{}, cloneRequestExtraBody(extraBody))
-}
-
-func extraBodyFromContext(ctx context.Context) map[string]any {
-	extraBody, _ := ctx.Value(extraBodyContextKey{}).(map[string]any)
-	return extraBody
 }
 
 func cloneRequestExtraBody(extraBody map[string]any) map[string]any {
@@ -912,43 +698,12 @@ func setRequestExtraBodyField(extraBody map[string]any, key string, value any) m
 	return extraBody
 }
 
-func injectExtraBody(req *http.Request) error {
-	extraBody := extraBodyFromContext(req.Context())
-	if len(extraBody) == 0 || req.Body == nil {
-		return nil
-	}
-
-	data, err := io.ReadAll(req.Body)
-	if err != nil {
-		return fmt.Errorf("llm: reading request body for extra_body: %w", err)
-	}
-	if err := req.Body.Close(); err != nil {
-		return fmt.Errorf("llm: closing request body for extra_body: %w", err)
-	}
-
-	body := map[string]any{}
-	if strings.TrimSpace(string(data)) != "" {
-		if err := json.Unmarshal(data, &body); err != nil {
-			return fmt.Errorf("llm: decoding request body for extra_body: %w", err)
-		}
-	}
-	maps.Copy(body, extraBody)
-
-	merged, err := json.Marshal(body)
-	if err != nil {
-		return fmt.Errorf("llm: encoding request body with extra_body: %w", err)
-	}
-	req.Body = io.NopCloser(bytes.NewReader(merged))
-	req.ContentLength = int64(len(merged))
-	req.GetBody = func() (io.ReadCloser, error) {
-		return io.NopCloser(bytes.NewReader(merged)), nil
-	}
-	return nil
-}
-
 func (c *OpenAIClient) Review(ctx context.Context, req *ReviewRequest) (*ReviewResponse, error) {
 	if req == nil {
 		return nil, fmt.Errorf("llm: nil review request")
+	}
+	if c.endpoint == nil {
+		return nil, fmt.Errorf("llm: missing base URL")
 	}
 	// One retryProgress spans the whole call, the reasoning-effort ladder in
 	// reviewLadder included, so the outcome is reported once per call instead of
@@ -1350,66 +1105,9 @@ func applyEffortSettings(req *ReviewRequest) {
 	req.ExtraBody = cloneRequestExtraBody(settings.ExtraBody)
 }
 
-func fallbackReasoningEfforts(effort string) []string {
-	normalized := strings.ToLower(strings.TrimSpace(effort))
-	for i, candidate := range reasoningEffortFallbackOrder {
-		if normalized == candidate {
-			return append([]string(nil), reasoningEffortFallbackOrder[i+1:]...)
-		}
-	}
-	return []string{"low", "minimal", "none", "off"}
-}
-
-func urgentReasoningEfforts(effort string, allowed map[string]struct{}) []string {
-	candidates := fallbackReasoningEfforts(effort)
-	out := make([]string, 0, len(candidates)+1)
-	seen := map[string]struct{}{}
-	add := func(candidate string) {
-		normalized := strings.ToLower(strings.TrimSpace(candidate))
-		if normalized == "" {
-			return
-		}
-		if _, ok := seen[normalized]; ok {
-			return
-		}
-		if !attemptReasoningEffortAllowed(normalized, allowed) {
-			return
-		}
-		seen[normalized] = struct{}{}
-		out = append(out, normalized)
-	}
-	for _, candidate := range slices.Backward(candidates) {
-		add(candidate)
-	}
-	add(effort)
-	if len(out) == 0 {
-		out = append(out, effort)
-	}
-	return out
-}
-
-func finalizationReasoningEffort(original string, allowed map[string]struct{}) string {
-	original = strings.ToLower(strings.TrimSpace(original))
-	for _, lower := range []string{"off", "none", "minimal"} {
-		if original == lower && attemptReasoningEffortAllowed(lower, allowed) {
-			return lower
-		}
-	}
-	if attemptReasoningEffortAllowed("low", allowed) {
-		return "low"
-	}
-	for _, effort := range []string{"off", "none", "minimal", "medium", "high", "xhigh", "max"} {
-		if attemptReasoningEffortAllowed(effort, allowed) {
-			return effort
-		}
-	}
-	// A provider may advertise only custom effort names. Keep requests within
-	// that advertised set rather than sending an unsupported standard value.
-	if custom := slices.Sorted(maps.Keys(allowed)); len(custom) > 0 {
-		return custom[0]
-	}
-	return original
-}
+var fallbackReasoningEfforts = ai.LowerEfforts
+var urgentReasoningEfforts = ai.UrgentEfforts
+var finalizationReasoningEffort = ai.FinalEffort
 
 // effortStepDirection names the direction of one reasoning-effort ladder step
 // for its retry line. The ladder descends from the requested effort for a
@@ -1593,7 +1291,7 @@ func (c *OpenAIClient) reviewOnce(ctx context.Context, req *ReviewRequest, progr
 		}
 	}
 
-	serializedPayload, err := serializedRequestPayload(payload, requestExtraBody)
+	serializedPayload, err := payload.Encode(requestExtraBody)
 	if err != nil {
 		progress.recordFailure("request could not be encoded")
 		return nil, callUsage, fmt.Errorf("llm: encoding request: %w", err)
@@ -1601,12 +1299,12 @@ func (c *OpenAIClient) reviewOnce(ctx context.Context, req *ReviewRequest, progr
 	requestBodyBytes := len(serializedPayload)
 	c.logf(ctx, "LLM request size: request_body_bytes=%d max_request_bytes=%d", requestBodyBytes, c.maxRequestBytes)
 	if c.maxRequestBytes > 0 && requestBodyBytes > c.maxRequestBytes {
-		trimmed, before, after, changed, trimErr := trimSerializedRequestToBytes(payload, requestExtraBody, c.maxRequestBytes)
+		trimmed, before, after, trimErr := ai.TrimOpenAIRequest(payload, requestExtraBody, c.maxRequestBytes)
 		if trimErr != nil {
 			progress.recordFailure("request could not be trimmed")
 			return nil, callUsage, fmt.Errorf("llm: trimming serialized request: %w", trimErr)
 		}
-		if !changed || after > c.maxRequestBytes {
+		if after >= before || after > c.maxRequestBytes {
 			progress.recordFailure("request too large after trimming")
 			return nil, callUsage, fmt.Errorf(
 				"llm: serialized request body too large after trimming: request_body_bytes=%d max_request_bytes=%d",
@@ -1669,7 +1367,7 @@ func (c *OpenAIClient) reviewOnce(ctx context.Context, req *ReviewRequest, progr
 		}
 	}
 
-	toolCalls, content, recoveredXMLToolCalls := mergeContentToolCalls(streamed.toolCalls, streamed.content)
+	toolCalls, content, recoveredXMLToolCalls := mergeContentToolCalls(streamed.toolCalls, streamed.content, req.Tools)
 	if recoveredXMLToolCalls > 0 {
 		c.logf(ctx, "Recovered XML-style tool calls: recovered=%d total_tool_calls=%d", recoveredXMLToolCalls, len(toolCalls))
 	}
@@ -1829,24 +1527,6 @@ func sanitizeToolCalls(toolCalls []ToolCall) []ToolCall {
 	return sanitized
 }
 
-func NormalizeToolCallArguments(arguments string) (string, bool) {
-	// Models calling zero-parameter tools sometimes send empty arguments.
-	// Normalize to an empty object instead of dropping the call, which would
-	// also drop its paired tool-result message from the history.
-	if strings.TrimSpace(arguments) == "" {
-		return "{}", true
-	}
-	var args any
-	if err := LenientUnmarshal(arguments, &args); err != nil {
-		return "", false
-	}
-	normalized, err := json.Marshal(args)
-	if err != nil {
-		return "", false
-	}
-	return string(normalized), true
-}
-
 func addTokenUsage(total *model.TokenUsage, usage model.TokenUsage) {
 	total.PromptTokens += usage.PromptTokens
 	total.CompletionTokens += usage.CompletionTokens
@@ -1924,7 +1604,6 @@ func (r requestRetries) backoffAttempt(status int) int {
 }
 
 func (c *OpenAIClient) reviewStream(ctx context.Context, payload openai.ChatCompletionRequest, extraBody map[string]any, sink ReasoningSink, maxReasoning time.Duration, totalUsage *model.TokenUsage, progress *retryProgress) (*streamedResponse, error) {
-	ctx = contextWithExtraBody(ctx, extraBody)
 	requestTooLargeRetried := false
 	var retries requestRetries
 	for attempt := 0; ; attempt++ {
@@ -1934,7 +1613,7 @@ func (c *OpenAIClient) reviewStream(ctx context.Context, payload openai.ChatComp
 		timeout := newReasoningTimeoutController(maxReasoning, streamCancel)
 		c.logf(ctx, "Sending LLM request: attempt=%d request_retries=%d rate_limit_retries=%d", attempt+1, retries.bounded, retries.rateLimit)
 
-		stream, err := c.sdkClient.CreateChatCompletionStream(streamCtx, payload)
+		stream, err := c.endpoint.OpenStreamWith(streamCtx, payload, extraBody)
 		capture := slot.snapshot()
 		if capture != nil && capture.code != 0 {
 			c.logf(ctx, "LLM stream opened: status=%s", capture.status)
@@ -1946,11 +1625,11 @@ func (c *OpenAIClient) reviewStream(ctx context.Context, payload openai.ChatComp
 			if status := statusCodeFromError(err, capture); status > 0 {
 				statusErr := newLLMHTTPStatusError(err, capture)
 				c.logf(ctx, "LLM request failed: attempt=%d error=%v", attempt+1, statusErr)
-				if body := httpErrorBody(err, capture); len(body) > 0 {
-					c.logMaybeJSON(ctx, "LLM raw response body:", body)
+				if capture != nil && len(capture.body) > 0 && !capture.hasJSONBody() {
+					c.logMaybeJSON(ctx, "LLM raw response body:", capture.body)
 				}
 				if isRequestTooLarge(status, statusErr.message) && !requestTooLargeRetried {
-					serialized, serializeErr := serializedRequestPayload(payload, extraBody)
+					serialized, serializeErr := payload.Encode(extraBody)
 					if serializeErr != nil {
 						progress.recordFailure("oversized request could not be encoded")
 						return nil, fmt.Errorf("llm: encoding oversized retry request: %w", serializeErr)
@@ -1959,12 +1638,12 @@ func (c *OpenAIClient) reviewStream(ctx context.Context, payload openai.ChatComp
 					if c.maxRequestBytes > 0 {
 						target = min(target, c.maxRequestBytes)
 					}
-					trimmed, before, after, changed, trimErr := trimSerializedRequestToBytes(payload, extraBody, target)
+					trimmed, before, after, trimErr := ai.TrimOpenAIRequest(payload, extraBody, target)
 					if trimErr != nil {
 						progress.recordFailure("oversized request could not be trimmed")
 						return nil, fmt.Errorf("llm: trimming oversized retry request: %w", trimErr)
 					}
-					if changed && after < before {
+					if after < before {
 						requestTooLargeRetried = true
 						payload = trimmed
 						// requestTooLargeRetried gates this to one shot, so no
@@ -1987,9 +1666,6 @@ func (c *OpenAIClient) reviewStream(ctx context.Context, payload openai.ChatComp
 				waitFor := c.retrier.BackoffForHTTPStatus(retries.backoffAttempt(status), status, resp, statusErr.message)
 				var retryLine string
 				if status == http.StatusTooManyRequests {
-					if _, ok := c.retrier.RateLimitMessageDelay(statusErr.message); ok {
-						c.logf(ctx, "Retry honoring 429 reset hint: %s", waitFor)
-					}
 					if budget := c.retrier.MaxTotalRateLimitWait; budget > 0 && retries.waited+waitFor > budget {
 						c.logf(ctx, "Rate limit retry budget exhausted: waited=%s next_wait=%s budget=%s", retries.waited, waitFor, budget)
 						// The budget is not spent, the next wait simply does not
@@ -2272,7 +1948,7 @@ func (c *OpenAIClient) logRetryOutcome(ctx context.Context, progress *retryProgr
 	c.logProgress(ctx, logging.StageModel, logging.StateWarn, reason)
 }
 
-func (c *OpenAIClient) collectStream(ctx context.Context, stream *openai.ChatCompletionStream, sink ReasoningSink, detector *reasoningLoopDetector, timeout *reasoningTimeoutController, cancel context.CancelFunc) (*streamedResponse, error) {
+func (c *OpenAIClient) collectStream(ctx context.Context, stream *openai.Stream, sink ReasoningSink, detector *reasoningLoopDetector, timeout *reasoningTimeoutController, cancel context.CancelFunc) (*streamedResponse, error) {
 	var (
 		contentBuilder   strings.Builder
 		toolCalls        []*toolCallBuilder
@@ -2355,7 +2031,7 @@ func (c *OpenAIClient) collectStream(ctx context.Context, stream *openai.ChatCom
 			if detector != nil && detector.Detected() {
 				return nil, detector.MakeError()
 			}
-			if detector != nil && detector.detectRepeatedChunkError(err) {
+			if detector != nil && detector.RepeatedChunk(err) {
 				return nil, detector.MakeError()
 			}
 			if idleExpired.Load() {
@@ -2396,16 +2072,16 @@ func (c *OpenAIClient) collectStream(ctx context.Context, stream *openai.ChatCom
 			if choice.FinishReason != "" {
 				lastFinishReason = string(choice.FinishReason)
 			}
-			if choice.Delta.ReasoningContent != "" {
+			if reasoning := cmp.Or(choice.Delta.ReasoningContent, choice.Delta.Reasoning); reasoning != "" {
 				if !reasoningStarted {
 					reasoningStarted = true
 					timeout.Start()
 				}
 				if s := ensureSink(); s != nil {
-					s.Append(choice.Delta.ReasoningContent)
+					s.Append(reasoning)
 				}
 				if detector != nil {
-					detector.onDelta(choice.Delta.ReasoningContent)
+					detector.Append(reasoning)
 				}
 			}
 			if choice.Delta.Content != "" {
@@ -2489,13 +2165,6 @@ type capturingTransport struct {
 
 func (t *capturingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	slot := captureSlotFromContext(req.Context())
-	if err := injectExtraBody(req); err != nil {
-		if slot != nil {
-			slot.set(nil)
-		}
-		return nil, err
-	}
-
 	resp, err := t.base.RoundTrip(req)
 	if err != nil {
 		if slot != nil {
@@ -2573,18 +2242,9 @@ func statusCodeFromError(err error, c *capture) int {
 		}
 	}
 
-	if apiErr, ok := errors.AsType[*openai.APIError](err); ok {
-		if apiErr.HTTPStatusCode > 0 {
-			return apiErr.HTTPStatusCode
-		}
+	if e, ok := errors.AsType[*ai.Error](err); ok {
+		return e.Status
 	}
-
-	if reqErr, ok := errors.AsType[*openai.RequestError](err); ok {
-		if reqErr.HTTPStatusCode > 0 {
-			return reqErr.HTTPStatusCode
-		}
-	}
-
 	if c != nil {
 		return c.code
 	}
@@ -2594,65 +2254,22 @@ func statusCodeFromError(err error, c *capture) int {
 
 func newLLMHTTPStatusError(err error, c *capture) *llmHTTPStatusError {
 	statusCode := statusCodeFromError(err, c)
-	status := ""
+	var status, message string
 	if c != nil {
 		status = c.status
 	}
-	message := ""
-
-	if apiErr, ok := errors.AsType[*openai.APIError](err); ok {
-		if apiErr.HTTPStatus != "" {
-			status = apiErr.HTTPStatus
-		}
-		if apiErr.HTTPStatusCode > 0 {
-			statusCode = apiErr.HTTPStatusCode
-		}
-		message = apiErr.Message
+	if e, ok := errors.AsType[*ai.Error](err); ok {
+		message = e.Message
+	} else if c != nil && !c.hasJSONBody() {
+		message = string(c.body)
 	}
-
-	if reqErr, ok := errors.AsType[*openai.RequestError](err); ok {
-		if reqErr.HTTPStatus != "" {
-			status = reqErr.HTTPStatus
-		}
-		if reqErr.HTTPStatusCode > 0 {
-			statusCode = reqErr.HTTPStatusCode
-		}
-		if message == "" {
-			message = providerErrorMessage(reqErr.Body)
-		}
-		if message == "" {
-			message = cleanHTTPErrorText(string(reqErr.Body))
-		}
-		if message == "" && reqErr.Err != nil {
-			message = cleanHTTPErrorText(reqErr.Err.Error())
-		}
-	}
-
-	if message == "" && c != nil {
-		message = providerErrorMessage(c.body)
-		if message == "" {
-			message = cleanHTTPErrorText(string(c.body))
-		}
-	}
-	message = cleanHTTPErrorText(message)
 
 	return &llmHTTPStatusError{
 		statusCode: statusCode,
 		status:     status,
-		message:    message,
+		message:    cleanHTTPErrorText(message),
 		cause:      err,
 	}
-}
-
-func httpErrorBody(err error, c *capture) []byte {
-	var reqErr *openai.RequestError
-	if errors.As(err, &reqErr) && len(reqErr.Body) > 0 {
-		return reqErr.Body
-	}
-	if c != nil && len(c.body) > 0 {
-		return c.body
-	}
-	return nil
 }
 
 func formatHTTPStatus(code int, status string) string {
@@ -2667,39 +2284,6 @@ func formatHTTPStatus(code int, status string) string {
 		return fmt.Sprintf("%d %s", code, text)
 	}
 	return fmt.Sprintf("%d", code)
-}
-
-func providerErrorMessage(body []byte) string {
-	if len(body) == 0 {
-		return ""
-	}
-	var value any
-	if err := json.Unmarshal(body, &value); err != nil {
-		return ""
-	}
-	return cleanHTTPErrorText(providerErrorMessageValue(value))
-}
-
-func providerErrorMessageValue(value any) string {
-	switch typed := value.(type) {
-	case map[string]any:
-		for _, key := range []string{"message", "detail", "error_description", "error"} {
-			if message := providerErrorMessageValue(typed[key]); message != "" {
-				return message
-			}
-		}
-	case []any:
-		var parts []string
-		for _, item := range typed {
-			if message := providerErrorMessageValue(item); message != "" {
-				parts = append(parts, message)
-			}
-		}
-		return strings.Join(parts, ", ")
-	case string:
-		return typed
-	}
-	return ""
 }
 
 func cleanHTTPErrorText(text string) string {
@@ -2737,20 +2321,20 @@ func isReasoningOnlyPeerInternalStreamError(err *streamReadError) bool {
 	if !err.partial.reasoned || err.partial.sawContent || err.partial.sawToolCalls {
 		return false
 	}
-	message := err.Error()
-	return strings.Contains(message, "stream error:") &&
-		strings.Contains(message, "INTERNAL_ERROR") &&
-		strings.Contains(message, "received from peer")
+	return isPeerInternalStreamError(err)
 }
 
 func retryableStreamReadError(err *streamReadError) bool {
-	if err == nil {
-		return false
-	}
-	if err.retryable {
-		return true
-	}
+	return err != nil && (err.retryable || isPeerInternalStreamError(err))
+}
+
+func isPeerInternalStreamError(err error) bool {
 	message := err.Error()
+	// StreamError.Error deliberately hides provider text. Inspect it only
+	// for classification and keep the original safe error for callers.
+	if e, ok := errors.AsType[*openai.StreamError](err); ok {
+		message = e.Message
+	}
 	return strings.Contains(message, "stream error:") &&
 		strings.Contains(message, "INTERNAL_ERROR") &&
 		strings.Contains(message, "received from peer")
@@ -2823,54 +2407,85 @@ func rawModelResponseForLog(streamed *streamedResponse) any {
 	}
 }
 
-func mergeContentToolCalls(structured []ToolCall, content string) ([]ToolCall, string, int) {
-	xmlCalls, cleanedContent := parseXMLToolCalls(content)
+func mergeContentToolCalls(structured []ToolCall, content string, tools []ToolDefinition) ([]ToolCall, string, int) {
+	xmlCalls, cleanedContent := parseXMLToolCalls(content, tools)
 	if len(structured) == 0 && len(xmlCalls) == 0 {
 		return nil, content, 0
 	}
 
 	merged := make([]ToolCall, 0, len(structured)+len(xmlCalls))
-	seen := make(map[string]struct{}, len(structured)+len(xmlCalls))
-	for _, call := range structured {
+	seen := make(map[string]int, cap(merged))
+	add := func(call ToolCall) bool {
 		key := canonicalToolCallKey(call)
-		if _, ok := seen[key]; ok {
-			continue
+		if i, ok := seen[key]; ok {
+			// A repaired call without an ID cannot be executed. Keep it for
+			// invalid-call feedback only if no usable equivalent arrives.
+			if strings.TrimSpace(merged[i].ID) == "" && strings.TrimSpace(call.ID) != "" {
+				merged[i] = call
+				return true
+			}
+			return false
 		}
-		seen[key] = struct{}{}
+		seen[key] = len(merged)
 		merged = append(merged, call)
+		return true
+	}
+	for _, call := range structured {
+		add(call)
 	}
 
 	recoveredXMLToolCalls := 0
 	for _, call := range xmlCalls {
-		key := canonicalToolCallKey(call)
-		if _, ok := seen[key]; ok {
-			continue
+		if add(call) {
+			recoveredXMLToolCalls++
 		}
-		seen[key] = struct{}{}
-		merged = append(merged, call)
-		recoveredXMLToolCalls++
 	}
 	return merged, cleanedContent, recoveredXMLToolCalls
 }
 
-func parseXMLToolCalls(content string) ([]ToolCall, string) {
+type xmlToolSchema struct {
+	Properties map[string]struct {
+		Type string `json:"type"`
+	} `json:"properties"`
+}
+
+func (s xmlToolSchema) argumentType(key string) string {
+	if property, ok := s.Properties[key]; ok {
+		return property.Type
+	}
+	// Match the case-insensitive lookup used by the typed tool decoder.
+	for name, property := range s.Properties {
+		if strings.EqualFold(name, key) {
+			return property.Type
+		}
+	}
+	return ""
+}
+
+func parseXMLToolCalls(content string, tools []ToolDefinition) ([]ToolCall, string) {
 	re := regexp.MustCompile(`(?s)<tool_call>\s*([A-Za-z_][A-Za-z0-9_]*)\s*(.*?)</tool_call>`)
 	matches := re.FindAllStringSubmatch(content, -1)
 	if len(matches) == 0 {
 		return nil, content
 	}
 
+	schemas := make(map[string]xmlToolSchema, len(tools))
+	for _, tool := range tools {
+		var schema xmlToolSchema
+		if json.Unmarshal(tool.Parameters, &schema) == nil {
+			schemas[tool.Name] = schema
+		}
+	}
 	calls := make([]ToolCall, 0, len(matches))
 	for _, match := range matches {
-		args := parseXMLToolCallArguments(match[2])
-		arguments, err := json.Marshal(args)
+		arguments, err := parseXMLToolCallArguments(match[2], schemas[match[1]])
 		if err != nil {
 			continue
 		}
 		calls = append(calls, ToolCall{
 			ID:        fmt.Sprintf("xml_tool_call_%d", len(calls)+1),
 			Name:      match[1],
-			Arguments: string(arguments),
+			Arguments: arguments,
 		})
 	}
 
@@ -2878,30 +2493,87 @@ func parseXMLToolCalls(content string) ([]ToolCall, string) {
 	return calls, cleaned
 }
 
-func parseXMLToolCallArguments(content string) map[string]any {
+func parseXMLToolCallArguments(content string, schema xmlToolSchema) (string, error) {
 	re := regexp.MustCompile(`(?s)<arg_key>\s*(.*?)\s*</arg_key>\s*<arg_value>\s*(.*?)\s*</arg_value>`)
 	matches := re.FindAllStringSubmatch(content, -1)
-	args := make(map[string]any, len(matches))
 	for _, match := range matches {
-		key := strings.TrimSpace(html.UnescapeString(match[1]))
+		match[1] = strings.TrimSpace(html.UnescapeString(match[1]))
+	}
+	// Keep deterministic key order without overwriting duplicate arguments.
+	// The catalog rejects them just as it does for structured tool calls.
+	slices.SortStableFunc(matches, func(a, b []string) int { return strings.Compare(a[1], b[1]) })
+	var args bytes.Buffer
+	enc := jsontext.NewEncoder(&args, jsontext.AllowDuplicateNames(true), jsontext.EscapeForHTML(true), jsontext.EscapeForJS(true))
+	if err := enc.WriteToken(jsontext.BeginObject); err != nil {
+		return "", err
+	}
+	for _, match := range matches {
+		key := match[1]
 		if key == "" {
 			continue
 		}
-		args[key] = parseXMLToolCallArgumentValue(match[2])
+		value := strings.TrimSpace(html.UnescapeString(match[2]))
+		kind := schema.argumentType(key)
+		// A search for "1_000" needs the literal text. Only interpret digit
+		// separators when the tool declares a numeric parameter.
+		var arg any = value
+		if kind != "string" && (!strings.Contains(value, "_") || kind == "integer" || kind == "number") {
+			arg = parseXMLToolCallArgumentValue(value)
+		}
+		raw, err := json.Marshal(arg)
+		if err != nil {
+			return "", err
+		}
+		if err := enc.WriteToken(jsontext.String(key)); err != nil {
+			return "", err
+		}
+		if err := enc.WriteValue(raw); err != nil {
+			return "", err
+		}
 	}
-	return args
+	if err := enc.WriteToken(jsontext.EndObject); err != nil {
+		return "", err
+	}
+	return strings.TrimSuffix(args.String(), "\n"), nil
 }
 
+var xmlDecimalPattern = regexp.MustCompile(`^([+-]?)([0-9]+(?:\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?$`)
+
 func parseXMLToolCallArgumentValue(value string) any {
-	value = strings.TrimSpace(html.UnescapeString(value))
 	// Numbers take precedence: ParseBool would otherwise turn "1"/"0" into
 	// booleans and corrupt numeric arguments. Booleans are recognized only for
 	// the literal JSON spellings, not ParseBool's "t"/"T"/"TRUE" variants.
 	if parsed, err := strconv.Atoi(value); err == nil {
 		return parsed
 	}
-	if parsed, err := strconv.ParseFloat(value, 64); err == nil {
-		return parsed
+	// ParseFloat checks separator placement and range. Build the JSON
+	// number from the original digits to avoid rounding large identifiers.
+	parsed, numberErr := strconv.ParseFloat(value, 64)
+	if numberErr == nil && strings.ContainsAny(value, "pP") {
+		// JSON has no hexadecimal floats. Convert the original binary
+		// fraction exactly, preserving integers beyond float64 precision.
+		// Avoid expanding an underflowing exponent into millions of zeros.
+		if parsed == 0 {
+			mantissa := value[:strings.IndexAny(value, "pP")]
+			if strings.Trim(mantissa, "+-0xX._") == "" {
+				return json.Number("0")
+			}
+			return value
+		}
+		if rat, ok := new(big.Rat).SetString(value); ok {
+			places, _ := rat.FloatPrec()
+			return json.Number(rat.FloatString(places))
+		}
+	}
+	if parts := xmlDecimalPattern.FindStringSubmatch(strings.ReplaceAll(value, "_", "")); numberErr == nil && parts != nil {
+		mantissa := strings.TrimLeft(parts[2], "0")
+		if mantissa == "" || mantissa[0] == '.' {
+			mantissa = "0" + mantissa
+		}
+		if parts[1] == "-" {
+			mantissa = "-" + mantissa
+		}
+		return json.Number(strings.TrimSuffix(mantissa, ".") + parts[3])
 	}
 	switch value {
 	case "true":
@@ -2913,15 +2585,18 @@ func parseXMLToolCallArgumentValue(value string) any {
 }
 
 func canonicalToolCallKey(call ToolCall) string {
-	var args any
-	if err := json.Unmarshal([]byte(call.Arguments), &args); err != nil {
+	// Model checks validate the original JSON. Keep malformed calls distinct
+	// from valid ones until then. A missing ID still allows a repaired match
+	// so an executable structured or XML call can replace the unusable one.
+	// jsontext also catches duplicate names before a map can hide them.
+	if strings.TrimSpace(call.ID) != "" && strings.TrimSpace(call.Arguments) != "" && !jsontext.Value(call.Arguments).IsValid() {
 		return call.Name + "\x00" + call.Arguments
 	}
-	normalized, err := json.Marshal(args)
-	if err != nil {
-		return call.Name + "\x00" + call.Arguments
+	normalized, ok := NormalizeToolCallArguments(call.Arguments)
+	if !ok {
+		normalized = call.Arguments
 	}
-	return call.Name + "\x00" + string(normalized)
+	return call.Name + "\x00" + normalized
 }
 
 func parseReviewResponseWithIDBackfill(content string, kind SchemaKind, constraints ResponseConstraints) (*ReviewResponse, int, error) {

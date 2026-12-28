@@ -15,11 +15,15 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
+
+	"github.com/mittwald/cli-kit/ai/retryafter"
+
+	openai "github.com/mittwald/cli-kit/ai/openai"
 
 	"github.com/dgrieser/nickpit/internal/logging"
 	"github.com/dgrieser/nickpit/internal/model"
-	openai "github.com/sashabaranov/go-openai"
 )
 
 func TestRequestPayloadForLogPreservesRequestFieldOrder(t *testing.T) {
@@ -840,6 +844,52 @@ func TestClientReviewRetriesRequestTooLargeOnceWithTrimmedPayload(t *testing.T) 
 }
 
 func TestClientReviewRetriesPromptTooLong400OnceWithTrimmedPayload(t *testing.T) {
+	t.Run("detail after large echoed input", func(t *testing.T) {
+		testPromptTooLongRetry(t, `{"input":"`+strings.Repeat("x", 64<<10)+`","detail":"prompt too long"}`)
+	})
+	for _, body := range []string{
+		"Your prompt is too long. Please reduce the length and try again.",
+		"[BadRequest] prompt too long",
+		`{"error":"Bad Request","message":"Your prompt is too long."}`,
+		`{"msg":"prompt too long"}`,
+		`{"message":"Bad Request","error":{"message":"Your prompt is too long."}}`,
+		`{"error":{"detail":"Bad request","input":"private"},"message":"prompt too long"}`,
+		`{"error":{"detail":"Bad request","input":"private"},"detail":"prompt too long"}`,
+		`{"error":{"detail":"Bad request","input":"private"},"error_description":"prompt too long"}`,
+		`{"error":{"detail":"prompt too long"},"message":"Bad request"}`,
+		`{"error":{"code":"context_length_exceeded","message":"Bad request"}}`,
+		`{"error":[{"code":"context_length_exceeded"}]}`,
+		`{"msg":"Bad request","error":"context_length_exceeded"}`,
+		`{"msg":"Bad request","error":"context_length_exceeded: reduce the number of tokens"}`,
+		`{"msg":"Bad request","error":"prompt too long"}`,
+		`{"errors":[{"message":"prompt too long","input":"private"}]}`,
+		`{"errors":{"messages":["Prompt is too long"]}}`,
+		`{"errors":{"prompt":["Prompt is too long"]}}`,
+		`{"errors":{"input":["Input is too long"]}}`,
+		`{"errors":{"input":["context_length_exceeded"]}}`,
+		`{"errors":{"input":["context_length_exceeded: reduce the number of tokens"]}}`,
+		`{"errors":{"input":["Maximum context length exceeded"]}}`,
+		`{"errors":{"input":["Prompt is too long"]}}`,
+		`{"errors":{"input":["Prompt too long"]}}`,
+		`{"errors":{"input":["Prompt length exceeded"]}}`,
+		`{"code":"context_length_exceeded","message":"Bad request"}`,
+		`{"error":{"type":"context_length_exceeded"}}`,
+		`{"type":"context_length_exceeded"}`,
+		`{"detail":{"type":"context_length_exceeded"}}`,
+		`{"detail":{"code":"context_length_exceeded"}}`,
+		`{"detail":[{"type":"context_length_exceeded"}]}`,
+		`{"detail":[{"code":"context_length_exceeded"}]}`,
+		`[{"code":"context_length_exceeded"}]`,
+		`{"detail":[{"msg":"prompt too long","input":"private"}]}`,
+	} {
+		t.Run(body, func(t *testing.T) {
+			testPromptTooLongRetry(t, body)
+		})
+	}
+}
+
+func testPromptTooLongRetry(t *testing.T, errorBody string) {
+	t.Helper()
 	var attempts int
 	var bodySizes []int
 	var secondMessages []map[string]any
@@ -851,7 +901,7 @@ func TestClientReviewRetriesPromptTooLong400OnceWithTrimmedPayload(t *testing.T)
 		}
 		bodySizes = append(bodySizes, len(body))
 		if attempts == 1 {
-			http.Error(w, "Your prompt is too long. Please reduce the length and try again.", http.StatusBadRequest)
+			http.Error(w, errorBody, http.StatusBadRequest)
 			return
 		}
 		var payload map[string]any
@@ -1061,6 +1111,34 @@ func TestRetrierBackoffCapsAtConfiguredBounds(t *testing.T) {
 	}
 }
 
+func TestRetrierBackoffScopesRateLimitHeaders(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		status     int
+		limit      time.Duration
+		retryAfter string
+		want       time.Duration
+	}{
+		{"unavailable", 503, time.Minute, "", time.Second},
+		{"disabled", 429, 0, "", time.Second},
+		{"enabled", 429, time.Minute, "", 20 * time.Second},
+		{"retry after on 503", 503, time.Minute, "10", 10 * time.Second},
+		{"retry after when disabled", 429, 0, "10", 10 * time.Second},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r := NewRetrier()
+			stubJitter(r)
+			r.SetMaxRateLimitDelay(tt.limit)
+			resp := &http.Response{StatusCode: tt.status, Header: http.Header{}}
+			resp.Header.Set("X-RateLimit-Reset", "20")
+			resp.Header.Set("Retry-After", tt.retryAfter)
+			if got := r.BackoffForHTTPStatus(0, tt.status, resp, ""); got != tt.want {
+				t.Fatalf("delay = %s, want %s", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestRetrierBackoffDoesNotOverflowAtHighAttemptCounts(t *testing.T) {
 	retrier := NewRetrier()
 	retrier.InitialBackoff = time.Second
@@ -1127,6 +1205,82 @@ func TestRetrierBackoffParsesRetryAfterHTTPDate(t *testing.T) {
 	resp.Header.Set("Retry-After", "soon")
 	if got := retrier.Backoff(0, resp); got != time.Second {
 		t.Fatalf("malformed retry-after backoff = %v, want 1s", got)
+	}
+}
+
+func TestRetrierPrefersRetryAfterToMessage(t *testing.T) {
+	r := NewRetrier()
+	now := time.Date(2026, 5, 18, 18, 18, 0, 0, time.UTC)
+	r.now = func() time.Time { return now }
+	for _, tc := range []struct {
+		header, message string
+		want            time.Duration
+	}{
+		{"120", "Try again in 1s", 2 * time.Minute},
+		{now.Add(time.Minute).Format(http.TimeFormat), "Try again in 1s", time.Minute},
+		{"600", "Try again in 1s", r.MaxRateLimitDelay()},
+		{"invalid", "Try again in 20s", 20 * time.Second},
+	} {
+		resp := &http.Response{StatusCode: http.StatusTooManyRequests, Header: http.Header{"Retry-After": {tc.header}}}
+		if got := r.BackoffForHTTPStatus(0, resp.StatusCode, resp, tc.message); got != tc.want {
+			t.Errorf("Retry-After %q and %q: wait %s, want %s", tc.header, tc.message, got, tc.want)
+		}
+	}
+}
+
+func TestRetrierBackoffFloorsRelative429Hint(t *testing.T) {
+	r := NewRetrier()
+	for message, want := range map[string]time.Duration{
+		"Try again in 1ms": r.InitialBackoff,
+		"Try again in 3s":  3 * time.Second,
+	} {
+		if got := r.BackoffForHTTPStatus(2, http.StatusTooManyRequests, nil, message); got != want {
+			t.Errorf("%q: got %s, want %s", message, got, want)
+		}
+	}
+}
+
+func TestClientReviewHonorsResetInMasked429Error(t *testing.T) {
+	for _, body := range []string{
+		`{"msg":"Too many requests","error":"Try again at 2026-05-18 18:18:30 UTC."}`,
+		`{"msg":"Too many requests","reset_at":"2026-05-18T18:18:30Z"}`,
+		`{"error":{"message":"Too many requests","reset_at":1779128310}}`,
+		`{"msg":"Too many requests","retry_after":"2026-05-18T18:18:30Z"}`,
+		`{"error":{"message":"Too many requests","retry_after":1779128310}}`,
+		`{"msg":"Too many requests","reset":"2026-05-18T18:18:30Z"}`,
+		`{"error":{"message":"Too many requests","reset":1779128310}}`,
+		`{"msg":"Too many requests","retry_at":"2026-05-18T18:18:30Z"}`,
+		`{"error":{"message":"Too many requests","retry_at":1779128310}}`,
+		`{"msg":"Too many requests","retryAfter":"2026-05-18T18:18:30Z"}`,
+		`{"error":{"message":"Too many requests","retryAfter":1779128310}}`,
+		`{"msg":"Too many requests","rate_limit_reset":"2026-05-18T18:18:30Z"}`,
+		`{"error":{"message":"Too many requests","rate_limit_reset":1779128310}}`,
+	} {
+		t.Run(body, func(t *testing.T) {
+			testRateLimitWaitBudget(t, body)
+		})
+	}
+}
+
+func testRateLimitWaitBudget(t *testing.T, body string) {
+	t.Helper()
+	var attempts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if attempts.Add(1) == 1 {
+			http.Error(w, body, http.StatusTooManyRequests)
+			return
+		}
+		writeValidReviewSSE(t, w)
+	}))
+	defer server.Close()
+	client := NewOpenAIClient(server.URL, "token", "model")
+	client.retrier.now = func() time.Time { return time.Date(2026, 5, 18, 18, 18, 0, 0, time.UTC) }
+	client.retrier.InitialBackoff = time.Millisecond
+	client.retrier.MaxBackoff = time.Millisecond
+	client.retrier.MaxTotalRateLimitWait = time.Second
+	_, err := client.Review(t.Context(), &ReviewRequest{UserContent: "user"})
+	if err == nil || !strings.Contains(err.Error(), "rate limit wait budget") || attempts.Load() != 1 {
+		t.Fatalf("expected the 30s reset to exceed the wait budget, attempts=%d err=%v", attempts.Load(), err)
 	}
 }
 
@@ -1227,12 +1381,12 @@ func TestParseRateLimitResetTimeSupportsCommonLayouts(t *testing.T) {
 		"Rate limit exceeded. Try again at 2026-05-18T18:18:30.000000000Z.",
 		"Rate limit exceeded. Try again at Mon, 18 May 2026 18:18:30 GMT.",
 	} {
-		times := parseRateLimitResetTimes(message)
-		if len(times) == 0 {
+		delay, ok := retryafter.Text(message, want.Add(-time.Minute), time.Hour)
+		if !ok {
 			t.Fatalf("failed to parse reset time from %q", message)
 		}
-		if !times[0].Equal(want) {
-			t.Fatalf("reset time = %v, want %v for %q", times[0], want, message)
+		if delay != time.Minute {
+			t.Fatalf("reset time = %v, want %v for %q", delay, time.Minute, message)
 		}
 	}
 }
@@ -1492,6 +1646,117 @@ func TestClientReviewRecoversXMLToolCallsFromContent(t *testing.T) {
 	}
 }
 
+func TestParseXMLToolCallsSearchArguments(t *testing.T) {
+	tools := []ToolDefinition{{
+		Name:       "search",
+		Parameters: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"},"max_results":{"type":"integer"}}}`),
+	}}
+	for _, query := range []string{"1e309", "1_000", "001", "true"} {
+		content := `<tool_call>search
+			<arg_key>query</arg_key><arg_value>` + query + `</arg_value>
+			<arg_key>max_results</arg_key><arg_value>1_000</arg_value>
+		</tool_call>`
+		calls, _, _ := mergeContentToolCalls(nil, content, tools)
+		if len(calls) != 1 || calls[0].Arguments != `{"max_results":1000,"query":"`+query+`"}` {
+			t.Errorf("query %q: unexpected search calls: %+v", query, calls)
+		}
+	}
+}
+
+func TestMergeContentToolCallsPreservesDuplicateXMLArgumentsForValidation(t *testing.T) {
+	tools := []ToolDefinition{{
+		Name:       "search",
+		Parameters: json.RawMessage(`{"properties":{"query":{"type":"string"}}}`),
+	}}
+	for _, key := range []string{"query", "  qu&#101;ry "} {
+		content := `<tool_call>search
+			<arg_key>query</arg_key><arg_value>foo</arg_value>
+			<arg_key>` + key + `</arg_key><arg_value>001</arg_value>
+		</tool_call>`
+		valid := ToolCall{ID: "valid", Name: "search", Arguments: `{"query":"001"}`}
+		calls, cleaned, recovered := mergeContentToolCalls([]ToolCall{valid}, content, tools)
+		if len(calls) != 2 || calls[0] != valid || calls[1].Arguments != `{"query":"foo","query":"001"}` || cleaned != "" || recovered != 1 {
+			t.Errorf("key %q: calls = %+v, content = %q, recovered = %d", key, calls, cleaned, recovered)
+		}
+	}
+}
+
+func TestParseXMLToolCallsHexadecimalSearchArguments(t *testing.T) {
+	tools := []ToolDefinition{{
+		Name:       "search",
+		Parameters: json.RawMessage(`{"properties":{"query":{"type":"string"},"max_results":{"type":"integer"}}}`),
+	}}
+	content := `<tool_call>search
+		<arg_key>query</arg_key><arg_value>0x1p2</arg_value>
+		<arg_key>max_results</arg_key><arg_value>0x1p2</arg_value>
+	</tool_call>`
+	calls, _ := parseXMLToolCalls(content, tools)
+	if len(calls) != 1 || calls[0].Arguments != `{"max_results":4,"query":"0x1p2"}` {
+		t.Fatalf("unexpected search calls: %+v", calls)
+	}
+}
+
+func TestParseXMLToolCallsUsesParameterTypes(t *testing.T) {
+	tools := []ToolDefinition{{
+		Name:       "custom",
+		Parameters: json.RawMessage(`{"properties":{"label":{"type":"string"},"score":{"type":"number"}}}`),
+	}}
+	content := `<tool_call>custom
+		<arg_key>Label</arg_key><arg_value> &#48;01 </arg_value>
+		<arg_key>SCORE</arg_key><arg_value>9_007_199_254_740_993.5</arg_value>
+		<arg_key>unknown</arg_key><arg_value>1_000</arg_value>
+	</tool_call>`
+	calls, _ := parseXMLToolCalls(content, tools)
+	if len(calls) != 1 || calls[0].Arguments != `{"Label":"001","SCORE":9007199254740993.5,"unknown":"1_000"}` {
+		t.Fatalf("unexpected tool calls: %+v", calls)
+	}
+}
+
+func TestMergeContentToolCallsPrefersUsableID(t *testing.T) {
+	const content = `answer<tool_call>search<arg_key>query</arg_key><arg_value>foo</arg_value></tool_call>`
+	for _, id := range []string{"", "  "} {
+		invalid := ToolCall{ID: id, Name: "search", Arguments: `{'query':'foo',}`}
+		got, cleaned, recovered := mergeContentToolCalls([]ToolCall{invalid}, content, nil)
+		want := ToolCall{ID: "xml_tool_call_1", Name: "search", Arguments: `{"query":"foo"}`}
+		if !slices.Equal(got, []ToolCall{want}) || cleaned != "answer" || recovered != 1 {
+			t.Errorf("id %q: calls = %v, content = %q, recovered = %d", id, got, cleaned, recovered)
+		}
+
+		valid := ToolCall{ID: "structured", Name: "search", Arguments: `{"query":"foo"}`}
+		got, _, recovered = mergeContentToolCalls([]ToolCall{invalid, valid, invalid}, content, nil)
+		if !slices.Equal(got, []ToolCall{valid}) || recovered != 0 {
+			t.Errorf("id %q: calls = %v, recovered = %d, want valid structured call only", id, got, recovered)
+		}
+	}
+}
+
+func TestMergeContentToolCallsKeepsMalformedArgumentsForValidation(t *testing.T) {
+	valid := ToolCall{ID: "valid", Name: "list_files", Arguments: `{"depth":2}`}
+	for _, args := range []string{`{"depth":2,}`, `{'depth':2}`, `{"depth":2} {}`, `{"depth":"bad","depth":2}`} {
+		invalid := ToolCall{ID: "invalid", Name: "list_files", Arguments: args}
+		for _, calls := range [][]ToolCall{{valid, invalid}, {invalid, valid}} {
+			got, _, _ := mergeContentToolCalls(calls, "", nil)
+			if !slices.Equal(got, calls) {
+				t.Errorf("merged calls = %v, want %v", got, calls)
+			}
+		}
+	}
+}
+
+func TestMergeContentToolCallsPreservesExactNumbers(t *testing.T) {
+	calls := []ToolCall{
+		{ID: "fraction", Name: "search", Arguments: `{"query":"foo","max_results":5.0000000000000001}`},
+		{ID: "integer", Name: "search", Arguments: `{"query":"foo","max_results":5}`},
+		{ID: "duplicate", Name: "search", Arguments: `{"max_results":5, "query":"foo"}`},
+		{ID: "first", Name: "lookup", Arguments: `{"id":9007199254740992}`},
+		{ID: "second", Name: "lookup", Arguments: `{"id":9007199254740993}`},
+	}
+	got, _, _ := mergeContentToolCalls(calls, "", nil)
+	if want := []ToolCall{calls[0], calls[1], calls[3], calls[4]}; !slices.Equal(got, want) {
+		t.Fatalf("merged calls = %v, want %v", got, want)
+	}
+}
+
 func TestClientReviewDeduplicatesXMLToolCalls(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		writeSSEChunk(t, w, map[string]any{
@@ -1729,6 +1994,40 @@ func TestClientReviewStreamsReasoningToLogger(t *testing.T) {
 	}
 	if !strings.HasSuffix(got, "\n") {
 		t.Fatalf("expected trailing newline, got %q", got)
+	}
+}
+
+func TestClientReviewStreamsReasoningAlias(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		delta map[string]string
+	}{
+		{"reasoning only", map[string]string{"reasoning": "thinking"}},
+		{"prefer reasoning_content", map[string]string{"reasoning_content": "thinking", "reasoning": "duplicate"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				writeSSEChunk(t, w, map[string]any{
+					"choices": []map[string]any{{"index": 0, "delta": tt.delta}},
+				})
+				writeValidReviewSSE(t, w)
+			}))
+			defer server.Close()
+
+			var sink BufferedReasoningSink
+			client := NewOpenAIClient(server.URL, "token", "model")
+			resp, err := client.Review(t.Context(), &ReviewRequest{
+				SystemPrompt:  "system",
+				UserContent:   "user",
+				ReasoningSink: &sink,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !resp.Reasoned || sink.String() != "thinking" {
+				t.Fatalf("reasoned = %t, reasoning = %q", resp.Reasoned, sink.String())
+			}
+		})
 	}
 }
 
@@ -2123,6 +2422,32 @@ func TestClientReviewReportsMissingFields(t *testing.T) {
 	}
 }
 
+func TestClientReviewRejectsEmptyNormalizedBaseURL(t *testing.T) {
+	for _, baseURL := range []string{"", "   ", " /// "} {
+		client := NewOpenAIClient(baseURL, "token", "model")
+		client.transport.base = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			t.Errorf("base URL %q sent a request to %s", baseURL, req.URL.Host)
+			return nil, errors.New("unexpected request")
+		})
+		_, err := client.Review(t.Context(), &ReviewRequest{UserContent: "private diff"})
+		if err == nil || !strings.Contains(err.Error(), "base URL") {
+			t.Errorf("base URL %q: got %v, want missing base URL error", baseURL, err)
+		}
+	}
+}
+
+func TestClientReviewEmptyErrorBodyReportsStatusOnce(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer server.Close()
+	client := NewOpenAIClient(server.URL, "token", "model")
+	_, err := client.Review(t.Context(), &ReviewRequest{UserContent: "user"})
+	if err == nil || err.Error() != "llm: api returned 400 Bad Request" {
+		t.Fatalf("unexpected provider error: %v", err)
+	}
+}
+
 func TestClientReviewReportsPlainTextHTTPErrorBody(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
@@ -2156,6 +2481,67 @@ func TestClientReviewReportsPlainTextHTTPErrorBody(t *testing.T) {
 	}
 	if !strings.Contains(gotLogs, "LLM raw response body:") || !strings.Contains(gotLogs, "404 page not found") {
 		t.Fatalf("logs should include provider response body:\n%s", gotLogs)
+	}
+}
+
+func TestClientReviewNeverDisplaysRawProviderJSON(t *testing.T) {
+	for _, body := range []string{
+		`{"input":"private echo","detail":"invalid parameter"}`,
+		"\uFEFF " + `{"input":"private echo","detail":"invalid parameter"}`,
+		`{"input":"private echo` + strings.Repeat("x", 64<<10) + `","detail":"invalid parameter"}`,
+		`{"input":"private echo`,
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, body)
+		}))
+		client := NewOpenAIClient(server.URL, "token", "model")
+		var logs bytes.Buffer
+		logger := logging.New(&logs, true, false)
+		logger.SetShowProgress(true)
+		client.SetLogger(logger)
+		_, err := client.Review(t.Context(), &ReviewRequest{SystemPrompt: "system", UserContent: "user"})
+		server.Close()
+		if err == nil || !strings.Contains(err.Error(), "400 Bad Request") ||
+			strings.Contains(err.Error(), "private echo") || strings.Contains(logs.String(), "private echo") {
+			t.Errorf("unsafe or missing diagnostic for %d-byte response", len(body))
+		}
+	}
+}
+
+func TestClientReviewDoesNotRetryJSONErrorOnHTTP200(t *testing.T) {
+	var attempts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		attempts.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"error":{"message":"private invalid parameter"}}`+"\n")
+	}))
+	defer server.Close()
+
+	client := NewOpenAIClient(server.URL, "token", "model")
+	client.retrier.InitialBackoff = time.Millisecond
+	client.retrier.MaxBackoff = time.Millisecond
+	_, err := client.Review(t.Context(), &ReviewRequest{UserContent: "user"})
+	provider, ok := errors.AsType[*openai.StreamError](err)
+	if !ok || provider.Message != "private invalid parameter" || strings.Contains(err.Error(), "private") {
+		t.Fatalf("expected a redacted provider error, got %v", err)
+	}
+	if got := attempts.Load(); got != 1 {
+		t.Fatalf("attempts = %d, want 1", got)
+	}
+}
+
+func TestClientReviewReportsProviderDetailWithoutOtherFields(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"detail":"invalid parameter","input":"echoed prompt"}`)
+	}))
+	defer server.Close()
+
+	client := NewOpenAIClient(server.URL, "token", "model")
+	_, err := client.Review(t.Context(), &ReviewRequest{SystemPrompt: "system", UserContent: "user"})
+	if err == nil || err.Error() != "llm: api returned 400 Bad Request: invalid parameter" {
+		t.Fatalf("unexpected provider error: %v", err)
 	}
 }
 
@@ -2938,6 +3324,22 @@ func TestClientReviewTreatsReasoningOnlyPeerInternalStreamErrorAsBudgetExhausted
 }
 
 func TestClientReviewRetriesRepeatedOutputChunkAtSameEffort(t *testing.T) {
+	t.Run("transport error", func(t *testing.T) {
+		testRepeatedOutputChunkRetry(t, &errorAfterReader{
+			reader: bytes.NewReader(nil),
+			err:    errors.New("error, litellm.MidStreamFallbackError: litellm.InternalServerError: The model is repeating the same chunk = \n\n\n\n.. Received Model Group=Qwen3.5-122B-A10B-FP8\nAvailable Model Group Fallbacks=None"),
+		})
+	})
+	t.Run("SSE error ending in newlines", func(t *testing.T) {
+		body := sseChunk(t, map[string]any{
+			"error": map[string]string{"message": "The model is repeating the same chunk = \n\n\n"},
+		})
+		testRepeatedOutputChunkRetry(t, io.NopCloser(strings.NewReader(body)))
+	})
+}
+
+func testRepeatedOutputChunkRetry(t *testing.T, firstBody io.ReadCloser) {
+	t.Helper()
 	var efforts []string
 	client := NewOpenAIClient("http://example.test", "token", "model")
 	client.transport.base = roundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -2951,13 +3353,8 @@ func TestClientReviewRetriesRepeatedOutputChunkAtSameEffort(t *testing.T) {
 		effort, _ := payload["reasoning_effort"].(string)
 		efforts = append(efforts, effort)
 
-		var body io.ReadCloser
-		if len(efforts) == 1 {
-			body = &errorAfterReader{
-				reader: bytes.NewReader(nil),
-				err:    errors.New("error, litellm.MidStreamFallbackError: litellm.InternalServerError: The model is repeating the same chunk = \n\n\n\n.. Received Model Group=Qwen3.5-122B-A10B-FP8\nAvailable Model Group Fallbacks=None"),
-			}
-		} else {
+		body := firstBody
+		if len(efforts) > 1 {
 			body = io.NopCloser(strings.NewReader(validReviewStream(t)))
 		}
 
@@ -3822,6 +4219,69 @@ func TestClientReviewContinuesAfterRejectedLowerReasoningEffort(t *testing.T) {
 }
 
 func TestClientReviewContinuesAfterRejectedOriginalReasoningEffort(t *testing.T) {
+	t.Run("message", func(t *testing.T) {
+		testRejectedOriginalEffort(t, http.StatusBadRequest, `{"error":{"message":"reasoning_effort value is invalid"}}`)
+	})
+	t.Run("validation location", func(t *testing.T) {
+		testRejectedOriginalEffort(t, http.StatusUnprocessableEntity, `{"detail":[{"loc":["body","reasoning_effort"],"msg":"invalid value","input":"private"}]}`)
+	})
+	t.Run("error parameter", func(t *testing.T) {
+		testRejectedOriginalEffort(t, http.StatusBadRequest, `{"error":{"param":"reasoning_effort","message":"unsupported","input":"private"}}`)
+	})
+	t.Run("effort in scalar error", func(t *testing.T) {
+		testRejectedOriginalEffort(t, http.StatusBadRequest, `{"msg":"Bad request","error":"Unsupported reasoning_effort value"}`)
+	})
+	t.Run("field validation errors", func(t *testing.T) {
+		testRejectedOriginalEffort(t, http.StatusUnprocessableEntity, `{"errors":{"reasoning_effort":["Invalid value"]}}`)
+	})
+	t.Run("unknown effort variant in scalar error", func(t *testing.T) {
+		testRejectedOriginalEffort(t, http.StatusUnprocessableEntity, `{"msg":"Bad request","error":"unknown variant \"high\""}`)
+	})
+	t.Run("parameter validation in scalar error", func(t *testing.T) {
+		testRejectedOriginalEffort(t, http.StatusUnprocessableEntity, `{"msg":"Bad request","error":"Failed to validate 1 parameters"}`)
+	})
+	t.Run("unsupported reasoning in scalar error", func(t *testing.T) {
+		testRejectedOriginalEffort(t, http.StatusUnprocessableEntity, `{"msg":"Bad request","error":"Reasoning is not supported"}`)
+	})
+	t.Run("contracted reasoning rejection in scalar error", func(t *testing.T) {
+		testRejectedOriginalEffort(t, http.StatusUnprocessableEntity, `{"msg":"Bad request","error":"This model doesn't support reasoning"}`)
+	})
+	t.Run("invalid reasoning value in scalar error", func(t *testing.T) {
+		testRejectedOriginalEffort(t, http.StatusUnprocessableEntity, `{"msg":"Bad request","error":"Invalid value for reasoning: high"}`)
+	})
+	t.Run("invalid reasoning value before colon", func(t *testing.T) {
+		testRejectedOriginalEffort(t, http.StatusUnprocessableEntity, `{"msg":"Bad request","error":"Invalid reasoning value: high"}`)
+	})
+	t.Run("invalid reasoning before colon", func(t *testing.T) {
+		testRejectedOriginalEffort(t, http.StatusUnprocessableEntity, `{"msg":"Bad request","error":"Invalid reasoning: high"}`)
+	})
+	t.Run("quoted reasoning parameter in scalar error", func(t *testing.T) {
+		testRejectedOriginalEffort(t, http.StatusUnprocessableEntity, `{"msg":"Bad request","error":"Invalid value for 'reasoning': high"}`)
+	})
+	t.Run("custom effort variant in scalar error", func(t *testing.T) {
+		testRejectedEffort(t, "provider-high", http.StatusUnprocessableEntity, `{"msg":"Bad request","error":"unknown variant \"provider-high\""}`)
+	})
+	t.Run("top-level location", func(t *testing.T) {
+		testRejectedOriginalEffort(t, http.StatusUnprocessableEntity, `{"loc":["body","reasoning_effort"],"msg":"invalid value","input":"private"}`)
+	})
+	t.Run("top-level parameter without message", func(t *testing.T) {
+		testRejectedOriginalEffort(t, http.StatusBadRequest, `{"param":"reasoning_effort"}`)
+	})
+	t.Run("parameter in validation object", func(t *testing.T) {
+		testRejectedOriginalEffort(t, http.StatusBadRequest, `{"detail":{"param":"reasoning_effort"}}`)
+	})
+	t.Run("parameter in validation list", func(t *testing.T) {
+		testRejectedOriginalEffort(t, http.StatusBadRequest, `{"detail":[{"param":"reasoning_effort"}]}`)
+	})
+}
+
+func testRejectedOriginalEffort(t *testing.T, status int, body string) {
+	t.Helper()
+	testRejectedEffort(t, "high", status, body)
+}
+
+func testRejectedEffort(t *testing.T, original string, status int, body string) {
+	t.Helper()
 	var efforts []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var payload map[string]any
@@ -3831,9 +4291,9 @@ func TestClientReviewContinuesAfterRejectedOriginalReasoningEffort(t *testing.T)
 		effort, _ := payload["reasoning_effort"].(string)
 		efforts = append(efforts, effort)
 		switch effort {
-		case "high":
-			w.WriteHeader(http.StatusBadRequest)
-			if _, err := w.Write([]byte(`{"error":{"message":"reasoning_effort value is invalid"}}`)); err != nil {
+		case original:
+			w.WriteHeader(status)
+			if _, err := io.WriteString(w, body); err != nil {
 				t.Fatalf("write error: %v", err)
 			}
 		case "low":
@@ -3849,12 +4309,12 @@ func TestClientReviewContinuesAfterRejectedOriginalReasoningEffort(t *testing.T)
 	resp, err := client.Review(context.Background(), &ReviewRequest{
 		SystemPrompt:    "system",
 		UserContent:     "user",
-		ReasoningEffort: "high",
+		ReasoningEffort: original,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := strings.Join(efforts, ","), "high,low"; got != want {
+	if got, want := strings.Join(efforts, ","), original+",low"; got != want {
 		t.Fatalf("reasoning efforts = %s, want %s", got, want)
 	}
 	if resp.ReasoningEffort != "low" {
@@ -4107,6 +4567,142 @@ func TestClientReviewRetriesRetryableStatus(t *testing.T) {
 	}
 	if resp.TokensUsed.TotalTokens != 6 {
 		t.Fatalf("total tokens = %d", resp.TokensUsed.TotalTokens)
+	}
+}
+
+func TestClientReviewKeepsCompletedStreamOnReadError(t *testing.T) {
+	client := NewOpenAIClient("http://example.test", "token", "model")
+	client.retrier.InitialBackoff = time.Millisecond
+	attempts := 0
+	client.transport.base = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		attempts++
+		_ = req.Body.Close()
+		body := iotest.DataErrReader(&errorAfterReader{
+			reader: bytes.NewReader([]byte(validReviewStream(t))), err: io.ErrUnexpectedEOF,
+		})
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(body), Request: req}, nil
+	})
+	resp, err := client.Review(t.Context(), &ReviewRequest{UserContent: "user"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if attempts != 1 || resp.TokensUsed.TotalTokens != 6 {
+		t.Fatalf("got %d attempts and %d tokens, want one attempt and six tokens", attempts, resp.TokensUsed.TotalTokens)
+	}
+}
+
+func TestClientReviewPreservesIndentedStreamEvents(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, `data: {"choices":[{"delta":{"content":"first"}}]}
+
+  data: {"choices":[{"delta":{"content":" middle"}}]}
+
+data: {"choices":[{"delta":{"content":" last"},"finish_reason":"stop"}]}
+
+	data: [DONE]
+
+`)
+	}))
+	defer server.Close()
+	client := NewOpenAIClient(server.URL, "token", "model")
+	resp, err := client.Review(t.Context(), &ReviewRequest{UserContent: "user", SchemaKind: SchemaKindText})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.RawResponse != "first middle last" {
+		t.Fatalf("streamed response = %q", resp.RawResponse)
+	}
+}
+
+func TestClientReviewKeepsFinishedResponseWithTruncatedTrailer(t *testing.T) {
+	const finished = `data: {"choices":[{"delta":{"content":"finished"},"finish_reason":"stop"}]}` + "\n\n"
+	for _, tt := range []struct{ name, trailer string }{
+		{"usage", `data: {"choices":[],"usage":{"total_tokens":`},
+		{"model after usage", `data: {"choices":[],"usage":{"total_tokens":4},"model":"cut`},
+		{"created after usage", `data: {"choices":[],"usage":{"total_tokens":4},"created":1734`},
+		{"model before usage", `data: {"choices":[],"model":"cut`},
+		{"model before choices", `data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1734,"model":"cut`},
+		{"partial null fingerprint", `data: {"choices":[],"usage":{"total_tokens":4},"system_fingerprint":nu`},
+		{"choices after usage", `data: {"usage":{"total_tokens":4},"choices":`},
+		{"obfuscation after usage", `data: {"usage":{"total_tokens":4},"obfuscation":"cut`},
+		{"done marker", "data: [DON"},
+		{"partial usage key", `data: {"choices":[],"usag`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var attempts atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				attempts.Add(1)
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, finished+tt.trailer)
+			}))
+			defer server.Close()
+			client := NewOpenAIClient(server.URL, "token", "model")
+			client.retrier.InitialBackoff = time.Millisecond
+			client.retrier.MaxBackoff = time.Millisecond
+			resp, err := client.Review(t.Context(), &ReviewRequest{UserContent: "user", SchemaKind: SchemaKindText})
+			if err != nil || resp == nil || resp.RawResponse != "finished" || attempts.Load() != 1 {
+				t.Fatalf("response=%+v err=%v attempts=%d", resp, err, attempts.Load())
+			}
+		})
+	}
+}
+
+func TestClientReviewStreamFailureRecovery(t *testing.T) {
+	const partial = `data: {"choices":[{"delta":{"content":"unfin`
+	const peerError = "stream error: stream ID 57; INTERNAL_ERROR; received from peer"
+	peerEvent := sseChunk(t, map[string]any{"error": map[string]string{"message": peerError}})
+	peerArray := sseChunk(t, map[string]any{"error": map[string]any{"message": []string{"private provider text", peerError}}})
+	reasoning := "data: " + `{"choices":[{"delta":{"reasoning":"thinking"}}]}` + "\n\n"
+	content := "data: " + `{"choices":[{"delta":{"content":"partial"}}]}` + "\n\n"
+	for _, tt := range []struct {
+		name        string
+		stream      string
+		readErr     error
+		wantEfforts string
+	}{
+		{"truncated event", partial, io.ErrUnexpectedEOF, "high,high"},
+		{"truncated final line", partial, io.EOF, "high,high"},
+		{"peer reset mid-line", reasoning + partial, errors.New(peerError), "high,medium"},
+		{"reported peer reset during reasoning", reasoning + peerEvent, io.EOF, "high,medium"},
+		{"reported peer reset during output", content + peerEvent, io.EOF, "high,high"},
+		{"peer reset in message array", content + peerArray, io.EOF, "high,high"},
+		{"malformed complete event", partial + "\n\n", io.EOF, "high"},
+		{"malformed event before truncation", partial + "\n\n" + partial, io.ErrUnexpectedEOF, "high"},
+		{"other provider error", "data: " + `{"error":{"message":"private provider text"}}` + "\n\n", io.EOF, "high"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			client := NewOpenAIClient("http://example.test", "token", "model")
+			client.retrier.InitialBackoff = time.Millisecond
+			var efforts []string
+			client.transport.base = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				var payload openai.ChatCompletionRequest
+				if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+					t.Fatal(err)
+				}
+				_ = req.Body.Close()
+				efforts = append(efforts, payload.ReasoningEffort)
+				// Return data and the terminal error in the same read.
+				body := io.NopCloser(iotest.DataErrReader(&errorAfterReader{
+					reader: bytes.NewReader([]byte(tt.stream)), err: tt.readErr,
+				}))
+				if len(efforts) > 1 {
+					body = io.NopCloser(strings.NewReader(validReviewStream(t)))
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: body, Request: req}, nil
+			})
+			_, err := client.Review(t.Context(), &ReviewRequest{UserContent: "user", ReasoningEffort: "high"})
+			if got := strings.Join(efforts, ","); got != tt.wantEfforts {
+				t.Fatalf("efforts = %s, want %s (err=%v)", got, tt.wantEfforts, err)
+			}
+			if tt.wantEfforts == "high" {
+				if err == nil || strings.Contains(err.Error(), "private provider text") {
+					t.Fatalf("expected safe stream failure, got %v", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 
@@ -5248,7 +5844,7 @@ func TestClientReviewStops429RetriesAfterTotalRateLimitBudget(t *testing.T) {
 	var attempts int
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		attempts++
-		http.Error(w, "Provider returned error: rate limited", http.StatusTooManyRequests)
+		http.Error(w, "Provider returned error: rate limited. Try again in 1ms", http.StatusTooManyRequests)
 	}))
 	defer server.Close()
 
@@ -5345,7 +5941,34 @@ func TestParseXMLToolCallArgumentValueParsesNumbersBeforeBools(t *testing.T) {
 		{"1", 1},
 		{"0", 0},
 		{"-3", -3},
-		{"2.5", 2.5},
+		{"2.5", json.Number("2.5")},
+		{"+5.0", json.Number("5.0")},
+		{"05.0", json.Number("5.0")},
+		{"-000.50e+1", json.Number("-0.50e+1")},
+		{".5", json.Number("0.5")},
+		{"5.", json.Number("5")},
+		{"+005.0000000000000001", json.Number("5.0000000000000001")},
+		{"+009223372036854775809", json.Number("9223372036854775809")},
+		{"5.0000000000000001", json.Number("5.0000000000000001")},
+		{"9223372036854775809", json.Number("9223372036854775809")},
+		{"9_007_199_254_740_993", json.Number("9007199254740993")},
+		{"+01_000.0_5e-1_0", json.Number("1000.05e-10")},
+		{"0x1p2", json.Number("4")},
+		{"-0X1.8P-1", json.Number("-0.75")},
+		{"0x20_0000_0000_0001p0", json.Number("9007199254740993")},
+		{"0x1.00000000000001p0", json.Number("1.00000000000000001387778780781445675529539585113525390625")},
+		{"0x1p1024", "0x1p1024"},
+		{"-0x0.0p-99", json.Number("0")},
+		{"0x1p-10000000", "0x1p-10000000"},
+		{"0x1p", "0x1p"},
+		{"1__000", "1__000"},
+		{"1_.0", "1_.0"},
+		{"1e309", "1e309"},
+		{"-1_0e308", "-1_0e308"},
+		{"+-5.0", "+-5.0"},
+		{".", "."},
+		{"1e", "1e"},
+		{"05.0ms", "05.0ms"},
 		{"true", true},
 		{"false", false},
 		{"True", "True"},
@@ -6073,4 +6696,34 @@ func TestLogRetryOutcomeReportsInvalidResponsesNoOneRetries(t *testing.T) {
 	if want := "Model      warn invalid response"; !strings.Contains(logs.String(), want) {
 		t.Fatalf("missing %q in:\n%s", want, logs.String())
 	}
+}
+
+func fuzzyReasoningCycle(first, second, closer string) []string {
+	lines := []string{
+		fmt.Sprintf("Actually, I need to check whether `%s` and `%s` are truly part of this patch before I finalize the review.", first, second),
+		fmt.Sprintf("The main issue is a potential race condition between `%s` and concurrent methods, but I need to separate new behavior from pre existing behavior.", closer),
+		"Let me formulate the finding with enough precision so the reviewer can act on it.",
+		fmt.Sprintf("**Finding: %s does not prevent concurrent %s or %s calls**", closer, first, second),
+		fmt.Sprintf("The `%s` method cancels all extenders and closes the Redis client, but it does not prevent concurrent calls to `%s` or `%s`.", closer, first, second),
+		fmt.Sprintf("If these methods run after `%s` releases the mutex, they can try to use the closed Redis client and surface errors during cleanup.", closer),
+		"**Priority: 2**",
+		fmt.Sprintf("**Suggestion**: Add a `closed` flag that is set in `%s` while holding the mutex, then check this flag before using Redis.", closer),
+		"Wait, I need to reconsider the priority because shutdown ordering may mean callers normally stop creating new sessions first.",
+		"However, from a defensive programming perspective, the guard is still better because it makes the lifecycle explicit.",
+		"Let me also check if there are other issues introduced by the patch.",
+		fmt.Sprintf("1. Missing error handling in `%s` and `%s` is pre existing, not introduced by the patch.", first, second),
+		"2. Potential goroutine leak is pre existing, not introduced by the patch.",
+		"3. Test coverage gap is real but secondary to the lifecycle race.",
+		"4. Architecture issue with context ownership is pre existing, not introduced by the patch.",
+		fmt.Sprintf("So the main issue introduced by the patch is the potential race condition between `%s` and concurrent methods.", closer),
+		"Let me finalize the finding.",
+		fmt.Sprintf("**Finding: %s does not prevent concurrent %s or %s calls**", closer, first, second),
+		fmt.Sprintf("The `%s` method cancels all extenders and closes the Redis client, but it does not prevent concurrent calls to `%s` or `%s`.", closer, first, second),
+		fmt.Sprintf("If these methods are called after `%s` returns, they might try to use the closed Redis client, leading to errors.", closer),
+		"**Priority: 2**",
+		fmt.Sprintf("**Suggestion**: Add a `closed` flag to the cache struct and check it in `%s` and `%s` before trying to use the Redis client.", first, second),
+		"Actually, I think I have been overthinking this, but the fix remains the same and the finding should be submitted.",
+		"The better solution is still to make the closed state explicit and avoid letting cleanup methods touch Redis after shutdown.",
+	}
+	return lines
 }

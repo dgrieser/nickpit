@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -72,6 +73,62 @@ func TestCapabilityCacheMissingFile(t *testing.T) {
 	}
 	if !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("error = %v, want os.ErrNotExist", err)
+	}
+}
+
+func TestCapabilityCacheRecoversAfterMalformedFile(t *testing.T) {
+	for _, contents := range []string{
+		`{"entries":[`,
+		`{"entries":"invalid"}`,
+		`{"entries":[{"detected_at":"not a timestamp"}]}`,
+		`{"entries":[{"detected_at":123}]}`,
+	} {
+		path := filepath.Join(t.TempDir(), "model-capabilities.json")
+		if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		const url = "https://example.invalid/v1"
+		if _, _, err := ReadCachedCapability(path, url, "model", "fp"); err == nil {
+			t.Fatalf("expected read error for %q", contents)
+		}
+		capability := config.ModelCapabilities{Model: "model", Response: true}
+		if err := WriteCachedCapability(path, url, "fp", capability, time.Unix(100, 0)); err != nil {
+			t.Errorf("replacing %q: %v", contents, err)
+			continue
+		}
+		got, ok, err := ReadCachedCapability(path, url, "model", "fp")
+		if err != nil || !ok || !got.Response {
+			t.Fatalf("after replacing %q: got %+v, ok=%t, err=%v", contents, got, ok, err)
+		}
+	}
+}
+
+func TestCapabilityCachePreservesFilesystemErrors(t *testing.T) {
+	dir := t.TempDir()
+	err := WriteCachedCapability(dir, "https://example.invalid/v1", "fp", config.ModelCapabilities{Model: "model"}, time.Now())
+	if _, ok := errors.AsType[*os.PathError](err); !ok {
+		t.Fatalf("writing to a directory: got %v, want filesystem error", err)
+	}
+}
+
+func TestCapabilityCacheConcurrentWrites(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "model-capabilities.json")
+	const url = "https://example.invalid/v1"
+	models := []string{"primary", "small"}
+	var wg sync.WaitGroup
+	for _, model := range models {
+		wg.Go(func() {
+			capability := config.ModelCapabilities{Model: model, Response: true}
+			if err := WriteCachedCapability(path, url, "fp", capability, time.Unix(100, 0)); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	for _, model := range models {
+		if _, ok, err := ReadCachedCapability(path, url, model, "fp"); err != nil || !ok {
+			t.Errorf("reading %s: ok=%t, err=%v", model, ok, err)
+		}
 	}
 }
 

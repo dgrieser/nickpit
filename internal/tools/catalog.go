@@ -2,7 +2,9 @@ package tools
 
 import (
 	"encoding/json"
+	"encoding/json/jsontext"
 	"fmt"
+	"math/big"
 	"sort"
 	"strings"
 
@@ -266,6 +268,103 @@ func lookupEntry(name string) (catalogEntry, bool) {
 		}
 	}
 	return catalogEntry{}, false
+}
+
+// DeduplicateCalls compacts one batch of normalized calls in place, keeping
+// the first usable ID for each distinct tool and argument pair.
+func DeduplicateCalls(calls []llm.ToolCall) []llm.ToolCall {
+	if len(calls) < 2 {
+		return calls
+	}
+	type callKey struct{ name, arguments string }
+	seen := make(map[callKey]int, len(calls))
+	unique := calls[:0]
+	for _, call := range calls {
+		key := callKey{call.Name, call.Arguments}
+		if i, ok := seen[key]; ok {
+			if strings.TrimSpace(unique[i].ID) == "" && strings.TrimSpace(call.ID) != "" {
+				unique[i] = call
+			}
+			continue
+		}
+		seen[key] = len(unique)
+		unique = append(unique, call)
+	}
+	return unique
+}
+
+// NormalizeCallArguments decodes a single JSON object without rounding numbers.
+// Keep the arguments in tool history consistent with the values used for execution.
+func NormalizeCallArguments(call *llm.ToolCall) (map[string]any, error) {
+	entry, known := lookupEntry(call.Name)
+	raw := jsontext.Value(call.Arguments)
+	// Some models use null for a call without arguments. Only a tool
+	// with no required parameters can run with its defaults.
+	if known && raw.Kind() == 'n' && raw.IsValid() {
+		for _, param := range entry.Parameters {
+			if param.Required {
+				return nil, fmt.Errorf("missing required argument %q", param.Name)
+			}
+		}
+		call.Arguments = "{}"
+		return map[string]any{}, nil
+	}
+	// Check for duplicate names before map decoding keeps only the last value.
+	if raw.Kind() != '{' || !raw.IsValid() {
+		return nil, fmt.Errorf("expected a single JSON object with unique argument names")
+	}
+	dec := json.NewDecoder(strings.NewReader(call.Arguments))
+	dec.UseNumber()
+	var args map[string]any
+	if err := dec.Decode(&args); err != nil {
+		return nil, err
+	}
+	// The typed tool decoder matches fields case-insensitively. Reject
+	// competing spellings before marshaling can change their order.
+	for key, value := range args {
+		for _, param := range entry.Parameters {
+			if key == param.Name || !strings.EqualFold(key, param.Name) {
+				continue
+			}
+			if _, duplicate := args[param.Name]; duplicate {
+				return nil, fmt.Errorf("duplicate argument %q", param.Name)
+			}
+			args[param.Name] = value
+			delete(args, key)
+			break
+		}
+	}
+	NormalizeIntegerArguments(call.Name, args)
+	encoded, err := json.Marshal(args)
+	if err != nil {
+		return nil, err
+	}
+	call.Arguments = string(encoded)
+	return args, nil
+}
+
+// NormalizeIntegerArguments canonicalizes exact integers, including negative
+// zero, for catalog integer parameters. Leave invalid values for the tool's
+// typed decoder so the caller receives its usual schema feedback.
+func NormalizeIntegerArguments(name string, args map[string]any) {
+	entry, _ := lookupEntry(name)
+	for key, arg := range args {
+		number, ok := arg.(json.Number)
+		if !ok || (number != "-0" && !strings.ContainsAny(number.String(), ".eE")) {
+			continue
+		}
+		for _, param := range entry.Parameters {
+			// Match encoding/json's case-insensitive struct field lookup.
+			if param.Type != "integer" || !strings.EqualFold(key, param.Name) {
+				continue
+			}
+			// A float64 would round 5.0000000000000001 to 5.
+			if value, ok := new(big.Rat).SetString(number.String()); ok && value.IsInt() && value.Num().IsInt64() {
+				args[key] = value.Num().Int64()
+			}
+			break
+		}
+	}
 }
 
 func (entry catalogEntry) apiDescription() string {

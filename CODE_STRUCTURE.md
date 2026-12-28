@@ -74,10 +74,7 @@ This document maps the production Go code. Test files live beside the code they 
 - `internal/llm/finalize_schema.go`: Finalization response schema and suggestion-shape handling.
 - `internal/llm/verdict_schema.go`: Overall verdict response schema.
 - `internal/llm/summarize_schema.go`: Summarization response schema.
-- `internal/llm/jsonx.go`: Lenient JSON parsing and extraction helpers.
-- `internal/llm/prompt.go`: Prompt message helpers.
-- `internal/llm/reasoning_buffer.go`: Captures and bounds streamed reasoning text.
-- `internal/llm/reasoning_loop.go`: Streaming reasoning-loop detector (character runs, exact line/block repetition, token-shingle recurrence), staged over the reasoning time budget; zero-config.
+- `internal/llm/reasoning_loop.go` delegates loop detection, reasoning buffers, JSON recovery and prompt rendering to cli-kit.
 - `internal/llm/retry.go`: Retryability classification and retry helpers.
 
 ## Data Models and Formatting

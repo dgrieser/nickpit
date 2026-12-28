@@ -242,7 +242,11 @@ func TestAgentBudgetCancelsToolsAndPreservesCompletedEvidence(t *testing.T) {
 func TestAgentBudgetToolLimitFallbackCapturesInterruptedNotes(t *testing.T) {
 	client := &budgetRoundClient{respond: func(ctx context.Context, req *llm.ReviewRequest) (*llm.ReviewResponse, error) {
 		if len(req.Tools) > 0 {
-			return &llm.ReviewResponse{ToolCalls: []llm.ToolCall{{ID: "one", Name: "custom", Arguments: `{}`}, {ID: "two", Name: "custom", Arguments: `{}`}}, TokensUsed: model.TokenUsage{TotalTokens: 2}}, nil
+			// Two distinct requests must exceed the one-call budget after deduplication.
+			return &llm.ReviewResponse{ToolCalls: []llm.ToolCall{
+				{ID: "one", Name: "custom", Arguments: `{"page":1}`},
+				{ID: "two", Name: "custom", Arguments: `{"page":2}`},
+			}, TokensUsed: model.TokenUsage{TotalTokens: 2}}, nil
 		}
 		if !req.Finalize {
 			req.ReasoningSink.Append("FALLBACK_REASONING")

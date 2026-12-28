@@ -8,9 +8,8 @@ require (
 	github.com/charmbracelet/glamour v0.10.0
 	github.com/google/uuid v1.6.0
 	github.com/ije/esbuild-internal v0.28.1
-	github.com/mittwald/cli-kit v0.16.0
+	github.com/mittwald/cli-kit v0.17.26
 	github.com/odvcencio/gotreesitter v0.52.0
-	github.com/sashabaranov/go-openai v1.41.2
 	github.com/spf13/cobra v1.10.2
 	golang.org/x/mod v0.42.0
 	golang.org/x/sys v0.50.0
@@ -50,5 +49,3 @@ require (
 	golang.org/x/term v0.48.0 // indirect
 	golang.org/x/text v0.43.0 // indirect
 )
-
-replace github.com/sashabaranov/go-openai => github.com/dgrieser/go-openai v0.0.0-20260417101125-737ccbf46cee

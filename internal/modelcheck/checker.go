@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -576,18 +577,13 @@ func (c *Checker) toolsProbe(ctx context.Context, effort string) ProbeResult {
 			probe.Error = "model stopped before required tool sequence completed"
 			return probe
 		}
-		messages = append(messages, llm.Message{Role: "assistant", ToolCalls: resp.ToolCalls})
-		for _, call := range resp.ToolCalls {
-			content, err := executeToolCall(ctx, engine, call, allowedTools, &listed)
-			if err != nil {
-				c.logProgressFor(c.probeInfo(probe.Name, probe.ReasoningEffort), logging.StageTool, logging.StateError, fmt.Sprintf("%s error=%q", call.Name, err.Error()))
-				probe.Status = StatusFailed
-				probe.Error = err.Error()
-				return probe
-			}
-			c.logProgressFor(c.probeInfo(probe.Name, probe.ReasoningEffort), logging.StageTool, logging.StateOK, call.Name)
-			messages = append(messages, llm.Message{Role: "tool", ToolCallID: call.ID, Name: call.Name, Content: content})
+		turn, err := c.executeProbeTools(ctx, probe, engine, resp.ToolCalls, allowedTools, &listed)
+		if err != nil {
+			probe.Status = StatusFailed
+			probe.Error = err.Error()
+			return probe
 		}
+		messages = append(messages, turn...)
 	}
 	probe.Status = StatusFailed
 	probe.Error = "tool probe exceeded maximum rounds"
@@ -653,18 +649,13 @@ func (c *Checker) toolsJSONSchemaProbe(ctx context.Context, effort string) Probe
 			probe.Status = StatusOK
 			return probe
 		}
-		messages = append(messages, llm.Message{Role: "assistant", ToolCalls: resp.ToolCalls})
-		for _, call := range resp.ToolCalls {
-			content, err := executeToolCall(ctx, engine, call, allowedTools, &listed)
-			if err != nil {
-				c.logProgressFor(c.probeInfo(probe.Name, probe.ReasoningEffort), logging.StageTool, logging.StateError, fmt.Sprintf("%s error=%q", call.Name, err.Error()))
-				probe.Status = StatusFailed
-				probe.Error = err.Error()
-				return probe
-			}
-			c.logProgressFor(c.probeInfo(probe.Name, probe.ReasoningEffort), logging.StageTool, logging.StateOK, call.Name)
-			messages = append(messages, llm.Message{Role: "tool", ToolCallID: call.ID, Name: call.Name, Content: content})
+		turn, err := c.executeProbeTools(ctx, probe, engine, resp.ToolCalls, allowedTools, &listed)
+		if err != nil {
+			probe.Status = StatusFailed
+			probe.Error = err.Error()
+			return probe
 		}
+		messages = append(messages, turn...)
 	}
 	probe.Status = StatusFailed
 	probe.Error = "tool probe exceeded maximum rounds"
@@ -910,15 +901,47 @@ type toolArgs struct {
 	Depth int    `json:"depth"`
 }
 
-func executeToolCall(ctx context.Context, engine *memoryEngine, call llm.ToolCall, allowed map[string]struct{}, listed *bool) (string, error) {
-	if _, ok := allowed[call.Name]; !ok {
-		return "", fmt.Errorf("unsupported tool %q", call.Name)
+func (c *Checker) executeProbeTools(ctx context.Context, probe ProbeResult, engine *memoryEngine, calls []llm.ToolCall, allowed map[string]struct{}, listed *bool) ([]llm.Message, error) {
+	info := c.probeInfo(probe.Name, probe.ReasoningEffort)
+	fail := func(name string, err error) ([]llm.Message, error) {
+		c.logProgressFor(info, logging.StageTool, logging.StateError, fmt.Sprintf("%s error=%q", name, err.Error()))
+		return nil, err
 	}
-	var args toolArgs
-	if strings.TrimSpace(call.Arguments) != "" {
-		if err := json.Unmarshal([]byte(call.Arguments), &args); err != nil {
-			return "", fmt.Errorf("invalid arguments for %s: %w", call.Name, err)
+	calls = slices.Clone(calls)
+	for i := range calls {
+		call := &calls[i]
+		if _, ok := allowed[call.Name]; !ok {
+			return fail(call.Name, fmt.Errorf("unsupported tool %q", call.Name))
 		}
+		if strings.TrimSpace(call.Arguments) == "" {
+			call.Arguments = "{}"
+		}
+		if _, err := toolcatalog.NormalizeCallArguments(call); err != nil {
+			return fail(call.Name, fmt.Errorf("invalid arguments for %s: %w", call.Name, err))
+		}
+	}
+	calls = toolcatalog.DeduplicateCalls(calls)
+	for _, call := range calls {
+		if strings.TrimSpace(call.ID) == "" {
+			return fail(call.Name, fmt.Errorf("missing tool call ID for %s", call.Name))
+		}
+	}
+	messages := []llm.Message{{Role: "assistant", ToolCalls: calls}}
+	for _, call := range calls {
+		content, err := executeToolCall(ctx, engine, call, listed)
+		if err != nil {
+			return fail(call.Name, err)
+		}
+		c.logProgressFor(info, logging.StageTool, logging.StateOK, call.Name)
+		messages = append(messages, llm.Message{Role: "tool", ToolCallID: call.ID, Name: call.Name, Content: content})
+	}
+	return messages, nil
+}
+
+func executeToolCall(ctx context.Context, engine *memoryEngine, call llm.ToolCall, listed *bool) (string, error) {
+	var args toolArgs
+	if err := json.Unmarshal([]byte(call.Arguments), &args); err != nil {
+		return "", fmt.Errorf("invalid arguments for %s: %w", call.Name, err)
 	}
 	switch call.Name {
 	case "list_files":

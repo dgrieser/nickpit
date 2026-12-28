@@ -12,6 +12,7 @@ import (
 	"github.com/dgrieser/nickpit/internal/logging"
 	"github.com/dgrieser/nickpit/internal/model"
 	"github.com/dgrieser/nickpit/internal/retrieval"
+	"github.com/dgrieser/nickpit/internal/tools"
 )
 
 type agentLoopRequest struct {
@@ -665,38 +666,57 @@ func invalidToolCallFeedback(toolCalls []llm.ToolCall) string {
 	)
 }
 
-func filterAgentToolCalls(toolCalls []llm.ToolCall, tools []llm.ToolDefinition) ([]llm.ToolCall, int) {
+func filterAgentToolCalls(toolCalls []llm.ToolCall, definitions []llm.ToolDefinition) ([]llm.ToolCall, int) {
 	if len(toolCalls) == 0 {
 		return nil, 0
 	}
-	knownTools := make(map[string]struct{}, len(tools))
-	for _, tool := range tools {
+	knownTools := make(map[string]struct{}, len(definitions))
+	for _, tool := range definitions {
 		if tool.Name != "" {
 			knownTools[tool.Name] = struct{}{}
 		}
 	}
 	valid := make([]llm.ToolCall, 0, len(toolCalls))
-	dropped := 0
 	for _, toolCall := range toolCalls {
-		if validAgentToolCall(toolCall, knownTools) {
-			toolCall.Arguments, _ = llm.NormalizeToolCallArguments(toolCall.Arguments)
+		if normalizeAgentToolCall(&toolCall, knownTools) {
 			valid = append(valid, toolCall)
-		} else {
-			dropped++
 		}
 	}
-	return valid, dropped
+	// Deduplicate after integer normalization and before charging the budget.
+	valid = tools.DeduplicateCalls(valid)
+	return valid, len(toolCalls) - len(valid)
 }
 
-func validAgentToolCall(toolCall llm.ToolCall, knownTools map[string]struct{}) bool {
+// rawToolArguments lets lenient recovery skip unrelated arrays such as
+// "[1]" before an object. Preserve every member for duplicate validation.
+type rawToolArguments string
+
+func (a *rawToolArguments) UnmarshalJSON(data []byte) error {
+	if len(data) == 0 || (data[0] != '{' && string(data) != "null") {
+		return errors.New("expected a tool argument object")
+	}
+	*a = rawToolArguments(data)
+	return nil
+}
+
+func normalizeAgentToolCall(toolCall *llm.ToolCall, knownTools map[string]struct{}) bool {
 	if strings.TrimSpace(toolCall.ID) == "" || strings.TrimSpace(toolCall.Name) == "" {
 		return false
 	}
 	if _, ok := knownTools[toolCall.Name]; !ok {
 		return false
 	}
-	var args map[string]any
-	if err := llm.LenientUnmarshal(toolCall.Arguments, &args); err != nil {
+	if strings.TrimSpace(toolCall.Arguments) == "" {
+		toolCall.Arguments = "{}"
+	} else {
+		var raw rawToolArguments
+		if err := llm.LenientUnmarshal(toolCall.Arguments, &raw); err != nil {
+			return false
+		}
+		toolCall.Arguments = string(raw)
+	}
+	args, err := tools.NormalizeCallArguments(toolCall)
+	if err != nil {
 		return false
 	}
 	switch toolCall.Name {
